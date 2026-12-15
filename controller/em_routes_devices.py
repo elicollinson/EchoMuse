@@ -31,6 +31,7 @@ import em_labels
 import em_pairing
 import em_reconcile
 import em_shell
+import em_solenoid_duplex
 import em_ssh_keys
 import em_state
 import em_wifi
@@ -57,6 +58,9 @@ def register(app: web.Application) -> None:
     app.router.add_post("/api/devices/{id}/wifi",         _post_device_wifi)
     app.router.add_post("/api/devices/{id}/wifi/scan",    _post_device_wifi_scan)
     app.router.add_post("/api/devices/{id}/ssh",          _post_device_ssh)
+    app.router.add_post("/api/devices/{id}/solenoid/start", _post_solenoid_start)
+    app.router.add_post("/api/devices/{id}/solenoid/stop",  _post_solenoid_stop)
+    app.router.add_get("/api/solenoid/status",              _get_solenoid_status)
 
 
 @auth.require_auth
@@ -658,3 +662,55 @@ async def _post_device_ssh(request: web.Request) -> web.Response:
                           "state": {"config": config}})
     return em_http.ok({"device_id": device_id, "enabled": enabled,
                        "authorized_keys": stored, "pushed": pushed})
+
+
+@auth.require_auth
+async def _get_solenoid_status(request: web.Request) -> web.Response:
+    """GET /api/solenoid/status — list devices currently in Solenoid duplex mode."""
+    return em_http.ok({"active_devices": em_solenoid_duplex.active_devices()})
+
+
+@auth.require_admin
+async def _post_solenoid_start(request: web.Request) -> web.Response:
+    """POST /api/devices/{id}/solenoid/start — enter on-demand Solenoid duplex mode.
+    `{id}` may be a device_id, a room label (e.g. 'office'), or 'last'.
+    """
+    selector = request.match_info["id"]
+    body = {}
+    if request.can_read_body:
+        with contextlib.suppress(Exception):
+            body = await em_http.json_body(request)
+
+    loop = asyncio.get_event_loop()
+    live, label = await loop.run_in_executor(None, em_solenoid_duplex.resolve_device, selector)
+    if live is None:
+        return em_http.error("device_offline", f"No online device matching: {selector}", 404)
+
+    try:
+        started = await em_solenoid_duplex.start_session(
+            live,
+            room=str(body.get("room") or label),
+            satellite_url=body.get("satellite_url"),
+            token=body.get("token"),
+            idle_timeout_s=body.get("idle_timeout_s"),
+        )
+    except ValueError as exc:
+        return em_http.error("solenoid_unconfigured", str(exc), 400)
+
+    return em_http.ok({
+        "device_id": live.device_id,
+        "room": str(body.get("room") or label),
+        "started": started,
+        "active": em_solenoid_duplex.is_active(live.device_id),
+    })
+
+
+@auth.require_admin
+async def _post_solenoid_stop(request: web.Request) -> web.Response:
+    """POST /api/devices/{id}/solenoid/stop — exit Solenoid duplex mode cleanly."""
+    selector = request.match_info["id"]
+    loop = asyncio.get_event_loop()
+    live, _ = await loop.run_in_executor(None, em_solenoid_duplex.resolve_device, selector)
+    device_id = live.device_id if live is not None else selector
+    stopped = await em_solenoid_duplex.stop_session(device_id)
+    return em_http.ok({"device_id": device_id, "stopped": stopped})

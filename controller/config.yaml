@@ -19,7 +19,9 @@ version: "2.28.0"
 # add-on changes before they reach main (Supervisor clones the default
 # branch), and "it compiles onnxruntime" made that loop look far more
 # expensive than it is. tools/make_dev_addon.sh packages one.
-image: "ghcr.io/wilbowes/echomuse-controller"
+# Commented out in this fork so Home Assistant Supervisor builds from the
+# fork's Dockerfile (includes em_solenoid_duplex.py).
+# image: "ghcr.io/wilbowes/echomuse-controller"
 slug: "controller"
 description: "Local, open-source voice assistant controller for rooted Echo Dot 2nd Gen devices — wake word, fleet dashboard, and Home Assistant integration via ESPHome."
 url: "https://github.com/wilbowes/EchoMuse"
@@ -104,6 +106,9 @@ options:
   # goes idle while the controller is still waiting, which is the same silent
   # failure from the other side.
   tts_wait_timeout: 30
+  solenoid_satellite_url: ""
+  solenoid_satellite_token: ""
+  solenoid_idle_timeout_s: 90
 schema:
   server_host: "str"
   server_port: "int(1,65535)"
@@ -120,3 +125,6 @@ schema:
   log_levels: "str"
   extra_ca_cert: "str?"
   tts_wait_timeout: "int(5,120)"
+  solenoid_satellite_url: "str?"
+  solenoid_satellite_token: "password?"
+  solenoid_idle_timeout_s: "int(10,600)"

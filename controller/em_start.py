@@ -45,6 +45,9 @@ OPTION_ENV_VARS = {
     "log_levels": "LOG_LEVELS",
     "extra_ca_cert": "EM_EXTRA_CA_CERT",
     "tts_wait_timeout": "EM_TTS_WAIT_TIMEOUT",
+    "solenoid_satellite_url": "SOLENOID_SATELLITE_URL",
+    "solenoid_satellite_token": "SOLENOID_SATELLITE_TOKEN",
+    "solenoid_idle_timeout_s": "SOLENOID_IDLE_TIMEOUT_S",
 }
 
 if OPTIONS_PATH.is_file():
