@@ -1,5 +1,6 @@
 """Unit tests for on-demand Solenoid duplex mode (em_solenoid_duplex)."""
 
+import struct
 import sys
 from pathlib import Path
 
@@ -25,3 +26,13 @@ def test_build_satellite_url_preserves_existing_query_params():
     assert "conversationId=abc" in url
     assert "audio=binary" in url
     assert "room=Kitchen" in url
+
+
+def test_pcm16_rms_distinguishes_silence_from_speech():
+    silence = bytes(2560)
+    assert em_solenoid_duplex.pcm16_rms(silence) == 0.0
+
+    # Constant +1000 amplitude (~0.0305 normalized RMS, well above 0.004 threshold)
+    loud = struct.pack("<1280h", *([1000] * 1280))
+    rms = em_solenoid_duplex.pcm16_rms(loud)
+    assert rms > em_solenoid_duplex.MIC_SPEECH_RMS_THRESHOLD

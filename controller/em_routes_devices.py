@@ -693,9 +693,13 @@ async def _post_solenoid_start(request: web.Request) -> web.Response:
             satellite_url=body.get("satellite_url"),
             token=body.get("token"),
             idle_timeout_s=body.get("idle_timeout_s"),
+            max_session_s=body.get("max_session_s"),
+            allow_no_aec=bool(body.get("allow_no_aec", False)),
         )
     except ValueError as exc:
         return em_http.error("solenoid_unconfigured", str(exc), 400)
+    except em_solenoid_duplex.AecDisabledError as exc:
+        return em_http.error("aec_disabled", str(exc), 409)
 
     return em_http.ok({
         "device_id": live.device_id,

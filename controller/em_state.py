@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 # The live device registry — keyed by device_id (ro.serialno).
 devices: dict[str, "Device"] = {}
 
+# Most recent device_id that initiated a voice turn (used by Solenoid duplex "last").
+last_voice_device_id: str | None = None
+
 # Device id -> the board its firmware reported (em_boards), connected or not.
 # Seeded from the database at startup so satellites started before their Echo
 # connects show the right model.

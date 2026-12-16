@@ -3,12 +3,14 @@ On-demand full-duplex bridge from a rooted EchoMuse Echo Dot to Solenoid
 Assistant's `/api/voice/satellite` WebSocket (AmphionLive-1.0 + Inkling).
 
 Normal wake-word turns stay on stock Home Assistant Assist so everyday smart-home
-commands stay snappy and single-turn. Calling `start_session(device_id_or_label)`
-(via POST /api/devices/{id}/solenoid/start, or `{id} == "last"`) flips that
-specific Echo Dot into continuous 80 ms full-duplex mode until:
+commands stay snappy and single-turn. Calling `start_session(device)`
+(via POST /api/devices/{id}/solenoid/start, where `{id}` is a device_id,
+room label, or `"last"` for the device that most recently ran a voice turn)
+flips that Echo Dot into continuous 80 ms full-duplex mode until:
   - AmphionLive invokes `end_conversation` (`{"type": "session_ended"}`),
-  - POST /api/devices/{id}/solenoid/stop is called, or
-  - the idle timeout expires (`SOLENOID_IDLE_TIMEOUT_S`, default 90s).
+  - POST /api/devices/{id}/solenoid/stop is called,
+  - the dedicated inactivity watchdog expires (`SOLENOID_IDLE_TIMEOUT_S`, default 90s), or
+  - the hard max session cap expires (`SOLENOID_MAX_SESSION_S`, default 600s).
 
 Wire formats match natively with zero resampling:
   - Upstream:   16 kHz S16_LE mono PCM (`em_wire.CHUNK_BYTES` = 2560 B / 80 ms)
@@ -17,13 +19,16 @@ Wire formats match natively with zero resampling:
 
 from __future__ import annotations
 
+import array
 import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
+import sys
 import time
-from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiohttp
 
@@ -35,10 +40,18 @@ import em_wire
 log = logging.getLogger("echomuse.solenoid")
 
 DEFAULT_IDLE_TIMEOUT_S = 90.0
+DEFAULT_MAX_SESSION_S = 600.0
+# Normalized S16_LE RMS floor used to detect real user speech activity on the
+# continuous mic stream (so quiet room noise doesn't defeat the idle watchdog).
+MIC_SPEECH_RMS_THRESHOLD = 0.004
 
 # Active duplex tasks keyed by device_id so stop/status can inspect or cancel them.
 _active_tasks: dict[str, asyncio.Task] = {}
 _stop_events: dict[str, asyncio.Event] = {}
+
+
+class AecDisabledError(RuntimeError):
+    """Raised when starting full-duplex on a device with on-device AEC disabled."""
 
 
 def _configured_url() -> str:
@@ -59,6 +72,32 @@ def _configured_idle_timeout() -> float:
         return DEFAULT_IDLE_TIMEOUT_S
 
 
+def _configured_max_session() -> float:
+    raw = (os.environ.get("SOLENOID_MAX_SESSION_S") or "").strip()
+    if not raw:
+        return DEFAULT_MAX_SESSION_S
+    try:
+        return max(30.0, float(raw))
+    except ValueError:
+        return DEFAULT_MAX_SESSION_S
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    """Compute normalized RMS (0.0..1.0) of 16-bit little-endian mono PCM."""
+    usable = (len(pcm) // 2) * 2
+    if usable <= 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    n = len(samples)
+    if n == 0:
+        return 0.0
+    mean_sq = sum(s * s for s in samples) / n
+    return math.sqrt(mean_sq) / 32768.0
+
+
 def build_satellite_url(base_url: str, room: str | None = None) -> str:
     """Append `room` and `audio=binary` query parameters to the satellite WS URL."""
     parsed = urlparse(base_url)
@@ -74,7 +113,8 @@ def resolve_device(selector: str) -> tuple[em_device.Device | None, str]:
     Resolve a live EchoMuse Device by:
       - exact `device_id`,
       - case-insensitive DB label (e.g. "office", "kitchen"), or
-      - `"last"` (most recently active online device by last_turn / connected).
+      - `"last"` (the device that most recently ran a voice turn via `em_state.last_voice_device_id`,
+        never heartbeat `last_seen`).
     Returns `(device, label)`.
     """
     sel = selector.strip()
@@ -87,19 +127,20 @@ def resolve_device(selector: str) -> tuple[em_device.Device | None, str]:
         row = db.get_device(sel) or {}
         return live, str(row.get("label") or sel)
 
-    # 2. Label match or "last"
-    rows = db.get_all_devices()
+    # 2. "last" -> device that most recently initiated a real voice turn
     if sel.lower() == "last":
-        online_rows = [r for r in rows if r.get("device_id") in em_state.devices]
-        if not online_rows:
+        last_id = em_state.last_voice_device_id
+        if not last_id:
             return None, ""
-        online_rows.sort(key=lambda r: str(r.get("last_seen") or ""), reverse=True)
-        chosen = online_rows[0]
-        did = chosen["device_id"]
-        return em_state.devices.get(did), str(chosen.get("label") or did)
+        live = em_state.devices.get(last_id)
+        if live is None:
+            return None, ""
+        row = db.get_device(last_id) or {}
+        return live, str(row.get("label") or last_id)
 
+    # 3. Case-insensitive room label match
     needle = sel.lower()
-    for row in rows:
+    for row in db.get_all_devices():
         label = str(row.get("label") or "").strip()
         if label.lower() == needle:
             did = row["device_id"]
@@ -141,14 +182,29 @@ async def start_session(
     satellite_url: str | None = None,
     token: str | None = None,
     idle_timeout_s: float | None = None,
+    max_session_s: float | None = None,
+    allow_no_aec: bool = False,
 ) -> bool:
     """
     Launch an async Solenoid duplex session on `device`.
-    Returns True if started, False if already active or URL not configured.
+    Returns True if started, False if already active.
+    Raises ValueError if SOLENOID_SATELLITE_URL is unset, or AecDisabledError if
+    on-device AEC is disabled and `allow_no_aec` is False.
     """
     url = (satellite_url or _configured_url()).strip()
     if not url:
         raise ValueError("SOLENOID_SATELLITE_URL is not configured")
+
+    eff_cfg = db.get_effective_device_config(device.device_id) or {}
+    aec_enabled = bool(eff_cfg.get("aecEnabled", True))
+    if not aec_enabled:
+        if not allow_no_aec:
+            raise AecDisabledError(
+                f"Device {device.device_id} has aecEnabled=False; enable AEC in EchoMuse "
+                "before starting full-duplex mode to prevent self-interruption."
+            )
+        log.warning("[%s] Starting Solenoid duplex with aecEnabled=False (allow_no_aec=True)", device.device_id)
+
     if is_active(device.device_id):
         return False
 
@@ -160,6 +216,7 @@ async def start_session(
             ws_url=build_satellite_url(url, room or None),
             token=(token if token is not None else _configured_token()),
             idle_timeout_s=(idle_timeout_s if idle_timeout_s is not None else _configured_idle_timeout()),
+            max_session_s=(max_session_s if max_session_s is not None else _configured_max_session()),
             stop_ev=stop_ev,
         ),
         name=f"solenoid-duplex-{device.device_id}",
@@ -190,10 +247,17 @@ async def _run_duplex_loop(
     ws_url: str,
     token: str,
     idle_timeout_s: float,
+    max_session_s: float,
     stop_ev: asyncio.Event,
 ) -> None:
     did = device.device_id
-    log.info("[%s] Starting Solenoid duplex session -> %s", did, ws_url)
+    log.info(
+        "[%s] Starting Solenoid duplex session -> %s (idle=%.0fs max=%.0fs)",
+        did,
+        ws_url,
+        idle_timeout_s,
+        max_session_s,
+    )
 
     async with device.voice_lock:
         was_paused = device.oww_paused.is_set()
@@ -201,14 +265,22 @@ async def _run_duplex_loop(
         _drain_queue(device.voice_queue)
         speaking = False
         pending_speaker = bytearray()
-        last_activity = time.monotonic()
+        started_at = time.monotonic()
+        last_activity = started_at
 
         headers: dict[str, str] = {}
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
         try:
-            await device.mic_start_turn()
+            # Stop any bounded lock_mic turn stream first so the subsequent
+            # ungated `mic_start` doesn't no-op against it (see em_button_events.py).
+            # Full-duplex needs the continuous ungated stream, NOT mic_start_turn(),
+            # which has a 5-second noSpeechTimeout in device/internal/client/data.go.
+            await device.mic_stop()
+            device.mic_gated = False
+            await device.send_control({"type": "mic_start"})
+
             async with aiohttp.ClientSession() as http_sess:
                 async with http_sess.ws_connect(ws_url, headers=headers, heartbeat=20.0) as ws:
                     log.info("[%s] Connected to Solenoid satellite WS", did)
@@ -224,22 +296,33 @@ async def _run_duplex_loop(
                                 await device.send_data(bytes([em_wire.SPEAKER_EOS_TYPE]))
                             speaking = False
 
+                    async def watchdog() -> None:
+                        while not stop_ev.is_set():
+                            await asyncio.sleep(1.0)
+                            now = time.monotonic()
+                            if now - started_at >= max_session_s:
+                                log.info("[%s] Solenoid duplex max session cap reached (%.0fs)", did, max_session_s)
+                                stop_ev.set()
+                                return
+                            if now - last_activity >= idle_timeout_s:
+                                log.info("[%s] Solenoid duplex idle timeout (%.0fs)", did, idle_timeout_s)
+                                stop_ev.set()
+                                return
+
                     async def pump_mic() -> None:
                         nonlocal last_activity
                         while not stop_ev.is_set():
                             try:
                                 item = await asyncio.wait_for(device.voice_queue.get(), timeout=0.5)
                             except asyncio.TimeoutError:
-                                if time.monotonic() - last_activity >= idle_timeout_s:
-                                    log.info("[%s] Solenoid duplex idle timeout (%.0fs)", did, idle_timeout_s)
-                                    stop_ev.set()
-                                    break
                                 continue
-                            if not isinstance(item, (bytes, bytearray)):
+                            if not isinstance(item, (bytes, bytearray)) or len(item) == 0:
                                 continue
-                            if len(item) == 0:
-                                continue
-                            await ws.send_bytes(bytes(item))
+                            frame = bytes(item)
+                            # Only count actual speech energy toward activity (not silent room frames)
+                            if pcm16_rms(frame) >= MIC_SPEECH_RMS_THRESHOLD:
+                                last_activity = time.monotonic()
+                            await ws.send_bytes(frame)
 
                     async def pump_speaker() -> None:
                         nonlocal speaking, last_activity
@@ -247,7 +330,7 @@ async def _run_duplex_loop(
                             if stop_ev.is_set():
                                 break
                             if msg.type == aiohttp.WSMsgType.BINARY:
-                                last_activity = time.monotonic()
+                                # Do NOT reset last_activity on raw binary frames (silence patches)
                                 if not speaking:
                                     device.begin_data_stream()
                                     speaking = True
@@ -257,12 +340,13 @@ async def _run_duplex_loop(
                                     del pending_speaker[:em_wire.SPEAKER_BYTES]
                                     await device.send_data(bytes([em_wire.SPEAKER_FRAME_TYPE]) + period)
                             elif msg.type == aiohttp.WSMsgType.TEXT:
-                                last_activity = time.monotonic()
                                 try:
                                     ev = json.loads(msg.data)
                                 except Exception:
                                     continue
                                 ev_type = ev.get("type")
+                                if ev_type in ("ready", "text", "user_text", "tool", "turn_complete", "interrupted"):
+                                    last_activity = time.monotonic()
                                 if ev_type == "interrupted":
                                     log.info("[%s] AmphionLive barge-in yield -> flushing Echo speaker", did)
                                     await flush_speaker(send_flush_ctrl=True)
@@ -286,10 +370,11 @@ async def _run_duplex_loop(
 
                     mic_task = asyncio.create_task(pump_mic(), name=f"solenoid-mic-{did}")
                     spk_task = asyncio.create_task(pump_speaker(), name=f"solenoid-spk-{did}")
+                    wd_task = asyncio.create_task(watchdog(), name=f"solenoid-wd-{did}")
                     stop_wait = asyncio.create_task(stop_ev.wait())
                     try:
-                        done, pending = await asyncio.wait(
-                            [mic_task, spk_task, stop_wait],
+                        _, pending = await asyncio.wait(
+                            [mic_task, spk_task, wd_task, stop_wait],
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         stop_ev.set()
@@ -306,9 +391,14 @@ async def _run_duplex_loop(
         except Exception as exc:
             log.warning("[%s] Solenoid duplex session failed: %s", did, exc)
         finally:
+            # Upstream post-turn contract (em_button_events.py): always follow
+            # mic_stop() with mic_start() so the Echo resumes wake-word listening
+            # cleanly (mic_start() itself is gated by device.wake_word_enabled).
             with contextlib.suppress(Exception):
                 await device.mic_stop()
             _drain_queue(device.voice_queue)
             if not was_paused:
                 device.oww_paused.clear()
+            with contextlib.suppress(Exception):
+                await device.mic_start()
             log.info("[%s] Solenoid duplex session exited; back to wake-word mode", did)
