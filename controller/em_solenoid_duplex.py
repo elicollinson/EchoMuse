@@ -9,7 +9,8 @@ room label, or `"last"` for the device that most recently ran a voice turn)
 flips that Echo Dot into continuous 80 ms full-duplex mode until:
   - AmphionLive invokes `end_conversation` (`{"type": "session_ended"}`),
   - POST /api/devices/{id}/solenoid/stop is called,
-  - the dedicated inactivity watchdog expires (`SOLENOID_IDLE_TIMEOUT_S`, default 90s), or
+  - the dedicated inactivity watchdog expires (`SOLENOID_IDLE_TIMEOUT_S`, default 90s;
+    paused while Solenoid reports `interaction_status.working == True`), or
   - the hard max session cap expires (`SOLENOID_MAX_SESSION_S`, default 600s).
 
 Wire formats match natively with zero resampling:
@@ -41,9 +42,13 @@ log = logging.getLogger("echomuse.solenoid")
 
 DEFAULT_IDLE_TIMEOUT_S = 90.0
 DEFAULT_MAX_SESSION_S = 600.0
-# Normalized S16_LE RMS floor used to detect real user speech activity on the
-# continuous mic stream (so quiet room noise doesn't defeat the idle watchdog).
-MIC_SPEECH_RMS_THRESHOLD = 0.004
+# Minimum floor for normalized S16_LE mic RMS; scaled up against device.noise_floor
+# so steady room noise (fans, AC, TV) does not keep the idle watchdog alive.
+MIC_SPEECH_RMS_MIN = 0.015
+MIC_NOISE_FLOOR_MULTIPLIER = 3.0
+# Normalized S16_LE RMS floor for incoming 48 kHz speaker PCM so long spoken
+# replies count as activity while silent audio patches do not.
+SPEAKER_SPEECH_RMS_THRESHOLD = 0.005
 
 # Active duplex tasks keyed by device_id so stop/status can inspect or cancel them.
 _active_tasks: dict[str, asyncio.Task] = {}
@@ -52,6 +57,10 @@ _stop_events: dict[str, asyncio.Event] = {}
 
 class AecDisabledError(RuntimeError):
     """Raised when starting full-duplex on a device with on-device AEC disabled."""
+
+
+class PrivateListeningError(RuntimeError):
+    """Raised when starting full-duplex on a device in private-listening mode."""
 
 
 def _configured_url() -> str:
@@ -96,6 +105,12 @@ def pcm16_rms(pcm: bytes) -> float:
         return 0.0
     mean_sq = sum(s * s for s in samples) / n
     return math.sqrt(mean_sq) / 32768.0
+
+
+def mic_activity_threshold(device: em_device.Device) -> float:
+    """Adaptive mic RMS threshold anchored to the controller's tracked noise_floor."""
+    noise_floor = float(getattr(device, "noise_floor", 0.0) or 0.0)
+    return max(MIC_SPEECH_RMS_MIN, noise_floor * MIC_NOISE_FLOOR_MULTIPLIER)
 
 
 def build_satellite_url(base_url: str, room: str | None = None) -> str:
@@ -188,12 +203,21 @@ async def start_session(
     """
     Launch an async Solenoid duplex session on `device`.
     Returns True if started, False if already active.
-    Raises ValueError if SOLENOID_SATELLITE_URL is unset, or AecDisabledError if
-    on-device AEC is disabled and `allow_no_aec` is False.
+    Raises:
+      - ValueError if SOLENOID_SATELLITE_URL is unset
+      - PrivateListeningError if `device.private_listening` is True (ungated
+        stream sends no audio outside a wake session in private listening mode)
+      - AecDisabledError if on-device AEC is disabled and `allow_no_aec` is False
     """
     url = (satellite_url or _configured_url()).strip()
     if not url:
         raise ValueError("SOLENOID_SATELLITE_URL is not configured")
+
+    if bool(getattr(device, "private_listening", False)):
+        raise PrivateListeningError(
+            f"Device {device.device_id} is in private-listening mode; full-duplex "
+            "requires controller stream mode so continuous audio reaches Solenoid."
+        )
 
     eff_cfg = db.get_effective_device_config(device.device_id) or {}
     aec_enabled = bool(eff_cfg.get("aecEnabled", True))
@@ -241,6 +265,39 @@ def _drain_queue(q: asyncio.Queue) -> None:
             break
 
 
+async def _run_watchdog(
+    *,
+    device_id: str,
+    started_at: float,
+    get_last_activity,
+    is_server_working,
+    idle_timeout_s: float,
+    max_session_s: float,
+    stop_ev: asyncio.Event,
+    tick_s: float = 1.0,
+) -> str:
+    """
+    Monitors both the hard session cap (`max_session_s`) and the idle timeout
+    (`idle_timeout_s`). The idle clock pauses while `is_server_working()` is True
+    (e.g. during delegated Inkling runs or screen approval waits), while the hard
+    cap always applies. Returns the stop reason ("max_session", "idle", or "stopped").
+    """
+    while not stop_ev.is_set():
+        await asyncio.sleep(tick_s)
+        if stop_ev.is_set():
+            return "stopped"
+        now = time.monotonic()
+        if now - started_at >= max_session_s:
+            log.info("[%s] Solenoid duplex max session cap reached (%.0fs)", device_id, max_session_s)
+            stop_ev.set()
+            return "max_session"
+        if not is_server_working() and (now - get_last_activity() >= idle_timeout_s):
+            log.info("[%s] Solenoid duplex idle timeout (%.0fs)", device_id, idle_timeout_s)
+            stop_ev.set()
+            return "idle"
+    return "stopped"
+
+
 async def _run_duplex_loop(
     device: em_device.Device,
     *,
@@ -249,6 +306,7 @@ async def _run_duplex_loop(
     idle_timeout_s: float,
     max_session_s: float,
     stop_ev: asyncio.Event,
+    session_factory=aiohttp.ClientSession,
 ) -> None:
     did = device.device_id
     log.info(
@@ -264,6 +322,7 @@ async def _run_duplex_loop(
         device.oww_paused.set()
         _drain_queue(device.voice_queue)
         speaking = False
+        server_working = False
         pending_speaker = bytearray()
         started_at = time.monotonic()
         last_activity = started_at
@@ -281,7 +340,7 @@ async def _run_duplex_loop(
             device.mic_gated = False
             await device.send_control({"type": "mic_start"})
 
-            async with aiohttp.ClientSession() as http_sess:
+            async with session_factory() as http_sess:
                 async with http_sess.ws_connect(ws_url, headers=headers, heartbeat=20.0) as ws:
                     log.info("[%s] Connected to Solenoid satellite WS", did)
 
@@ -296,19 +355,6 @@ async def _run_duplex_loop(
                                 await device.send_data(bytes([em_wire.SPEAKER_EOS_TYPE]))
                             speaking = False
 
-                    async def watchdog() -> None:
-                        while not stop_ev.is_set():
-                            await asyncio.sleep(1.0)
-                            now = time.monotonic()
-                            if now - started_at >= max_session_s:
-                                log.info("[%s] Solenoid duplex max session cap reached (%.0fs)", did, max_session_s)
-                                stop_ev.set()
-                                return
-                            if now - last_activity >= idle_timeout_s:
-                                log.info("[%s] Solenoid duplex idle timeout (%.0fs)", did, idle_timeout_s)
-                                stop_ev.set()
-                                return
-
                     async def pump_mic() -> None:
                         nonlocal last_activity
                         while not stop_ev.is_set():
@@ -319,18 +365,20 @@ async def _run_duplex_loop(
                             if not isinstance(item, (bytes, bytearray)) or len(item) == 0:
                                 continue
                             frame = bytes(item)
-                            # Only count actual speech energy toward activity (not silent room frames)
-                            if pcm16_rms(frame) >= MIC_SPEECH_RMS_THRESHOLD:
+                            if pcm16_rms(frame) >= mic_activity_threshold(device):
                                 last_activity = time.monotonic()
                             await ws.send_bytes(frame)
 
                     async def pump_speaker() -> None:
-                        nonlocal speaking, last_activity
+                        nonlocal speaking, server_working, last_activity
                         async for msg in ws:
                             if stop_ev.is_set():
                                 break
                             if msg.type == aiohttp.WSMsgType.BINARY:
-                                # Do NOT reset last_activity on raw binary frames (silence patches)
+                                # Count non-silent spoken audio toward activity so long
+                                # replies don't time out, while silent patches still expire.
+                                if pcm16_rms(msg.data) >= SPEAKER_SPEECH_RMS_THRESHOLD:
+                                    last_activity = time.monotonic()
                                 if not speaking:
                                     device.begin_data_stream()
                                     speaking = True
@@ -345,7 +393,10 @@ async def _run_duplex_loop(
                                 except Exception:
                                     continue
                                 ev_type = ev.get("type")
-                                if ev_type in ("ready", "text", "user_text", "tool", "turn_complete", "interrupted"):
+                                if ev_type == "interaction_status":
+                                    server_working = bool(ev.get("working"))
+                                    last_activity = time.monotonic()
+                                elif ev_type in ("ready", "text", "user_text", "turn_complete", "interrupted"):
                                     last_activity = time.monotonic()
                                 if ev_type == "interrupted":
                                     log.info("[%s] AmphionLive barge-in yield -> flushing Echo speaker", did)
@@ -370,7 +421,18 @@ async def _run_duplex_loop(
 
                     mic_task = asyncio.create_task(pump_mic(), name=f"solenoid-mic-{did}")
                     spk_task = asyncio.create_task(pump_speaker(), name=f"solenoid-spk-{did}")
-                    wd_task = asyncio.create_task(watchdog(), name=f"solenoid-wd-{did}")
+                    wd_task = asyncio.create_task(
+                        _run_watchdog(
+                            device_id=did,
+                            started_at=started_at,
+                            get_last_activity=lambda: last_activity,
+                            is_server_working=lambda: server_working,
+                            idle_timeout_s=idle_timeout_s,
+                            max_session_s=max_session_s,
+                            stop_ev=stop_ev,
+                        ),
+                        name=f"solenoid-wd-{did}",
+                    )
                     stop_wait = asyncio.create_task(stop_ev.wait())
                     try:
                         _, pending = await asyncio.wait(

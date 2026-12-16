@@ -698,6 +698,8 @@ async def _post_solenoid_start(request: web.Request) -> web.Response:
         )
     except ValueError as exc:
         return em_http.error("solenoid_unconfigured", str(exc), 400)
+    except em_solenoid_duplex.PrivateListeningError as exc:
+        return em_http.error("private_listening_active", str(exc), 409)
     except em_solenoid_duplex.AecDisabledError as exc:
         return em_http.error("aec_disabled", str(exc), 409)
 
