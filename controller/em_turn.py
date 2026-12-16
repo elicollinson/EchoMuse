@@ -60,6 +60,7 @@ async def run_voice_locked(device: em_device.Device, trigger_label: str = "unkno
     trace display, not a control-flow key) so a future change to the label
     format can't silently change behaviour here.
     """
+    em_state.last_voice_device_id = device.device_id
     drained = 0
     while not device.mic_queue.empty():
         try:
