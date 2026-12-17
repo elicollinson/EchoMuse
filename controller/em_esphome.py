@@ -93,6 +93,8 @@ import em_wav
 import em_oww_models
 import em_oww_metadata
 import em_player
+import em_solenoid_duplex
+import em_state
 import em_tasks
 import em_timers
 import em_tts_audio
@@ -178,6 +180,7 @@ AMBIENT_LUX_KEY  = 3   # TSL2540 ambient light, as an HA sensor
 MIC_MUTED_KEY    = 4   # the mic mute button, as a read-only binary sensor (#438)
 CPU_TEMP_KEY     = 5   # the CPU thermal zone (cpuTempC), as an HA sensor
 MAX_TEMP_KEY     = 6   # the hottest thermal zone now (maxTempC), as an HA sensor
+SOLENOID_SWITCH_KEY = 7   # Solenoid Conversation full-duplex switch
 
 # Press types the event entity advertises. double/triple were parked because
 # detecting them means delaying the single press by the multi-tap window to
@@ -625,6 +628,11 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                     name="Microphone Muted",
                     icon="mdi:microphone-off",
                 )
+            yield api_pb2.ListEntitiesSwitchResponse(
+                object_id="solenoid_conversation",
+                key=SOLENOID_SWITCH_KEY,
+                name="Solenoid Conversation",
+            )
             yield api_pb2.ListEntitiesDoneResponse()
             return
 
@@ -635,6 +643,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             # Otherwise HA shows "unknown" until the button is next pressed.
             if self._mic_capable:
                 yield self._mic_muted_msg()
+            yield self._solenoid_switch_msg()
             return
 
         if isinstance(msg, api_pb2.SubscribeVoiceAssistantRequest):
@@ -686,6 +695,38 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             else:
                 log.info(f"[{self._log_name}] wake word {'on' if want else 'off'} from HA")
                 self._apply_wake_word(want)
+            yield _HANDLED
+            return
+
+        if isinstance(msg, api_pb2.SwitchCommandRequest):
+            if msg.key == SOLENOID_SWITCH_KEY:
+                device_id = (
+                    self._owning_server.device_id
+                    if self._owning_server is not None
+                    else self.device_id
+                )
+                room = self.label
+                if msg.state:
+                    async def _start_solenoid() -> None:
+                        live = em_state.devices.get(device_id)
+                        if live is None:
+                            log.warning(f"[{device_id}] Solenoid switch ON ignored — device offline")
+                        else:
+                            try:
+                                await em_solenoid_duplex.start_session(live, room=room)
+                            except (
+                                ValueError,
+                                em_solenoid_duplex.PrivateListeningError,
+                                em_solenoid_duplex.AecDisabledError,
+                            ) as exc:
+                                log.warning(f"[{device_id}] Solenoid switch ON refused: {exc}")
+                        push_solenoid_switch_state(device_id)
+                    em_tasks.spawn(_start_solenoid())
+                else:
+                    async def _stop_solenoid() -> None:
+                        await em_solenoid_duplex.stop_session(device_id)
+                        push_solenoid_switch_state(device_id)
+                    em_tasks.spawn(_stop_solenoid())
             yield _HANDLED
             return
 
@@ -1145,6 +1186,17 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         return api_pb2.BinarySensorStateResponse(
             key=MIC_MUTED_KEY,
             state=bool(srv is not None and srv.mic_muted),
+        )
+
+    def _solenoid_switch_msg(self) -> api_pb2.SwitchStateResponse:
+        device_id = (
+            self._owning_server.device_id
+            if self._owning_server is not None
+            else self.device_id
+        )
+        return api_pb2.SwitchStateResponse(
+            key=SOLENOID_SWITCH_KEY,
+            state=em_solenoid_duplex.is_active(device_id),
         )
 
     def _apply_wake_word(self, on: bool) -> None:
@@ -2782,6 +2834,26 @@ async def push_media_state(device_id: str, state: str) -> None:
         satellite._send_one(satellite._media_state_msg())
     except Exception as e:
         log.debug(f"[{device_id}] media state push failed: {e}")
+
+
+def push_solenoid_switch_state(device_id: str) -> None:
+    """
+    em_solenoid_duplex → HA: push SwitchStateResponse for SOLENOID_SWITCH_KEY.
+    Best-effort — if Home Assistant is not connected, skip the push.
+    """
+    server = get_server(device_id)
+    if server is None:
+        return
+    satellite = server.get_satellite()
+    if satellite is None:
+        return
+    try:
+        satellite._send_one(satellite._solenoid_switch_msg())
+    except Exception as e:
+        log.debug(f"[{device_id}] solenoid switch state push failed: {e}")
+
+
+em_solenoid_duplex.set_on_session_end(push_solenoid_switch_state)
 
 
 async def update_oww_model(device_id: str, model_id: str) -> None:

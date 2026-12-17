@@ -53,6 +53,13 @@ SPEAKER_SPEECH_RMS_THRESHOLD = 0.005
 # Active duplex tasks keyed by device_id so stop/status can inspect or cancel them.
 _active_tasks: dict[str, asyncio.Task] = {}
 _stop_events: dict[str, asyncio.Event] = {}
+_on_session_end = None
+
+
+def set_on_session_end(callback) -> None:
+    """Register a callback `fn(device_id)` invoked whenever a duplex session ends."""
+    global _on_session_end
+    _on_session_end = callback
 
 
 class AecDisabledError(RuntimeError):
@@ -255,6 +262,10 @@ def _cleanup_refs(device_id: str, task: asyncio.Task, stop_ev: asyncio.Event) ->
         _active_tasks.pop(device_id, None)
     if _stop_events.get(device_id) is stop_ev:
         _stop_events.pop(device_id, None)
+    cb = _on_session_end
+    if cb is not None:
+        with contextlib.suppress(Exception):
+            cb(device_id)
 
 
 def _drain_queue(q: asyncio.Queue) -> None:

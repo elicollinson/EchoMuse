@@ -190,3 +190,110 @@ def test_duplex_loop_teardown_order_on_connection_failure():
         assert not dev.oww_paused.is_set()
 
     asyncio.run(_run())
+
+
+def test_esphome_solenoid_switch_list_subscribe_and_commands():
+    import em_esphome
+    from esphome.vendor import api_pb2
+
+    assert em_esphome.SOLENOID_SWITCH_KEY == 7
+
+    # Build a minimal EchoMuseSatellite stub without opening a real TCP socket
+    sat = object.__new__(em_esphome.EchoMuseSatellite)
+    sat.device_id = "dev-office"
+    sat.label = "Office"
+    sat._log_name = "dev-office"
+    sat.peer = "127.0.0.1"
+    sat._owning_server = SimpleNamespace(
+        device_id="dev-office",
+        mic_muted=False,
+        output_mute=SimpleNamespace(muted=False),
+    )
+    sat._button_event_capable = False
+    sat._ambient_light_capable = False
+    sat._temperature_capable = False
+    sat._mic_capable = False
+    sat._current_volume = 0.5
+    sat._current_muted = False
+    sat._media_state_msg = lambda: api_pb2.MediaPlayerStateResponse(key=em_esphome.MEDIA_PLAYER_KEY)
+    sent_msgs: list = []
+    sat._send_one = lambda m: sent_msgs.append(m)
+
+    # 1. ListEntitiesRequest advertises Solenoid Conversation switch before Done
+    listed = list(sat.handle_message(api_pb2.ListEntitiesRequest()))
+    switches = [m for m in listed if isinstance(m, api_pb2.ListEntitiesSwitchResponse)]
+    assert len(switches) == 1
+    assert switches[0].object_id == "solenoid_conversation"
+    assert switches[0].name == "Solenoid Conversation"
+    assert switches[0].key == em_esphome.SOLENOID_SWITCH_KEY
+    assert isinstance(listed[-1], api_pb2.ListEntitiesDoneResponse)
+
+    # 2. SubscribeStatesRequest reports SwitchStateResponse
+    with patch.object(em_solenoid_duplex, "is_active", return_value=False):
+        states = list(sat.handle_message(api_pb2.SubscribeStatesRequest()))
+    sw_states = [m for m in states if isinstance(m, api_pb2.SwitchStateResponse)]
+    assert len(sw_states) == 1
+    assert sw_states[0].key == em_esphome.SOLENOID_SWITCH_KEY
+    assert sw_states[0].state is False
+
+    # 3. SwitchCommandRequest ON/OFF and state push on start, refusal, and stop
+    async def _run_commands():
+        dev = _FakeDevice("dev-office")
+        fake_server = SimpleNamespace(get_satellite=lambda: sat)
+        active_flag = {"on": False}
+
+        async def _fake_start(device, *, room=""):
+            assert device is dev
+            assert room == "Office"
+            active_flag["on"] = True
+            return True
+
+        async def _fake_stop(device_id):
+            assert device_id == "dev-office"
+            active_flag["on"] = False
+            return True
+
+        with patch.dict(em_state.devices, {"dev-office": dev}, clear=True), \
+             patch.object(em_esphome, "get_server", return_value=fake_server), \
+             patch.object(em_solenoid_duplex, "start_session", side_effect=_fake_start), \
+             patch.object(em_solenoid_duplex, "stop_session", side_effect=_fake_stop), \
+             patch.object(em_solenoid_duplex, "is_active", side_effect=lambda _d: active_flag["on"]):
+            list(sat.handle_message(api_pb2.SwitchCommandRequest(key=em_esphome.SOLENOID_SWITCH_KEY, state=True)))
+            await asyncio.sleep(0.02)
+            assert sent_msgs[-1].key == em_esphome.SOLENOID_SWITCH_KEY
+            assert sent_msgs[-1].state is True
+
+            list(sat.handle_message(api_pb2.SwitchCommandRequest(key=em_esphome.SOLENOID_SWITCH_KEY, state=False)))
+            await asyncio.sleep(0.02)
+            assert sent_msgs[-1].key == em_esphome.SOLENOID_SWITCH_KEY
+            assert sent_msgs[-1].state is False
+
+        # Refused start still pushes authoritative state=False
+        async def _refuse_start(_device, *, room=""):
+            raise em_solenoid_duplex.AecDisabledError("aec off")
+
+        sent_msgs.clear()
+        with patch.dict(em_state.devices, {"dev-office": dev}, clear=True), \
+             patch.object(em_esphome, "get_server", return_value=fake_server), \
+             patch.object(em_solenoid_duplex, "start_session", side_effect=_refuse_start), \
+             patch.object(em_solenoid_duplex, "is_active", return_value=False):
+            list(sat.handle_message(api_pb2.SwitchCommandRequest(key=em_esphome.SOLENOID_SWITCH_KEY, state=True)))
+            await asyncio.sleep(0.02)
+            assert len(sent_msgs) == 1
+            assert sent_msgs[0].state is False
+
+        # Session-end hook pushes state=False when HA is connected, and skips cleanly when disconnected
+        sent_msgs.clear()
+        with patch.object(em_esphome, "get_server", return_value=fake_server), \
+             patch.object(em_solenoid_duplex, "is_active", return_value=False):
+            em_solenoid_duplex._cleanup_refs("dev-office", object(), asyncio.Event())
+            assert len(sent_msgs) == 1
+            assert sent_msgs[0].key == em_esphome.SOLENOID_SWITCH_KEY
+            assert sent_msgs[0].state is False
+
+        sent_msgs.clear()
+        with patch.object(em_esphome, "get_server", return_value=SimpleNamespace(get_satellite=lambda: None)):
+            em_solenoid_duplex._cleanup_refs("dev-office", object(), asyncio.Event())
+            assert sent_msgs == []
+
+    asyncio.run(_run_commands())
