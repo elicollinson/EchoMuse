@@ -2478,6 +2478,7 @@ async def start_esphome_servers(
     Called from em_controller.main().
     """
     global _azc
+    em_solenoid_duplex.set_on_session_end(push_solenoid_switch_state)
 
     # See em_controller.main()'s AsyncZeroconf call for why this is pinned to
     # SERVER_IP's own interface rather than left to auto-detect every one on
@@ -2851,9 +2852,6 @@ def push_solenoid_switch_state(device_id: str) -> None:
         satellite._send_one(satellite._solenoid_switch_msg())
     except Exception as e:
         log.debug(f"[{device_id}] solenoid switch state push failed: {e}")
-
-
-em_solenoid_duplex.set_on_session_end(push_solenoid_switch_state)
 
 
 async def update_oww_model(device_id: str, model_id: str) -> None:

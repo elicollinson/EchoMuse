@@ -209,12 +209,7 @@ def test_esphome_solenoid_switch_list_subscribe_and_commands():
         mic_muted=False,
         output_mute=SimpleNamespace(muted=False),
     )
-    sat._button_event_capable = False
-    sat._ambient_light_capable = False
-    sat._temperature_capable = False
-    sat._mic_capable = False
-    sat._current_volume = 0.5
-    sat._current_muted = False
+    sat._device_has = lambda cap: False
     sat._media_state_msg = lambda: api_pb2.MediaPlayerStateResponse(key=em_esphome.MEDIA_PLAYER_KEY)
     sent_msgs: list = []
     sat._send_one = lambda m: sent_msgs.append(m)
@@ -283,6 +278,7 @@ def test_esphome_solenoid_switch_list_subscribe_and_commands():
             assert sent_msgs[0].state is False
 
         # Session-end hook pushes state=False when HA is connected, and skips cleanly when disconnected
+        em_solenoid_duplex.set_on_session_end(em_esphome.push_solenoid_switch_state)
         sent_msgs.clear()
         with patch.object(em_esphome, "get_server", return_value=fake_server), \
              patch.object(em_solenoid_duplex, "is_active", return_value=False):
