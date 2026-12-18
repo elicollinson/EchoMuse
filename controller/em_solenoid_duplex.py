@@ -4,14 +4,22 @@ Assistant's `/api/voice/satellite` WebSocket (AmphionLive-1.0 + Inkling).
 
 Normal wake-word turns stay on stock Home Assistant Assist so everyday smart-home
 commands stay snappy and single-turn. Calling `start_session(device)`
-(via POST /api/devices/{id}/solenoid/start, where `{id}` is a device_id,
-room label, or `"last"` for the device that most recently ran a voice turn)
-flips that Echo Dot into continuous 80 ms full-duplex mode until:
+(via the ESPHome `Solenoid Conversation` switch or POST /api/devices/{id}/solenoid/start)
+flips that Echo Dot into a continuous multi-turn Solenoid conversation until:
   - AmphionLive invokes `end_conversation` (`{"type": "session_ended"}`),
-  - POST /api/devices/{id}/solenoid/stop is called,
+  - the ESPHome switch is turned off or POST /api/devices/{id}/solenoid/stop is called,
   - the dedicated inactivity watchdog expires (`SOLENOID_IDLE_TIMEOUT_S`, default 90s;
     paused while Solenoid reports `interaction_status.working == True`), or
   - the hard max session cap expires (`SOLENOID_MAX_SESSION_S`, default 600s).
+
+Acoustic echo protection (Option 1 — playback silence-gating + wake-word barge-in):
+  SpeexDSP's linear AEC on the Echo Dot Gen 2 leaves nonlinear residual echo
+  loud enough to trigger AmphionLive's 80 ms yield head. While the Echo speaker
+  is actively playing Solenoid audio (until the device's `playback.ended` report
+  plus a short room-reverb tail), this bridge sends 16 kHz silence to Solenoid
+  instead of live mic frames, while running EchoMuse's openWakeWord barge scorer
+  on the live mic so saying the wake word immediately flushes the speaker and
+  un-mutes the mic. Between turns, no wake word is needed.
 
 Wire formats match natively with zero resampling:
   - Upstream:   16 kHz S16_LE mono PCM (`em_wire.CHUNK_BYTES` = 2560 B / 80 ms)
@@ -49,6 +57,9 @@ MIC_NOISE_FLOOR_MULTIPLIER = 3.0
 # Normalized S16_LE RMS floor for incoming 48 kHz speaker PCM so long spoken
 # replies count as activity while silent audio patches do not.
 SPEAKER_SPEECH_RMS_THRESHOLD = 0.005
+# Short room-reverb tail after the device reports playback_stats ended before
+# re-opening the live mic stream to Solenoid.
+PLAYBACK_TAIL_GUARD_S = 0.25
 
 # Active duplex tasks keyed by device_id so stop/status can inspect or cancel them.
 _active_tasks: dict[str, asyncio.Task] = {}
@@ -68,6 +79,73 @@ class AecDisabledError(RuntimeError):
 
 class PrivateListeningError(RuntimeError):
     """Raised when starting full-duplex on a device in private-listening mode."""
+
+
+class _OwwBargeScorer:
+    """Thin wrapper around EchoMuse's cached OWW barge model + em_barge.decide."""
+
+    def __init__(self, device: em_device.Device, model, pred_key: str, warmup, em_barge_mod, em_oww_models_mod, np_mod):
+        self._device = device
+        self._model = model
+        self._pred_key = pred_key
+        self._warmup = warmup
+        self._em_barge = em_barge_mod
+        self._em_oww_models = em_oww_models_mod
+        self._np = np_mod
+        self._prev_score = 0.0
+        self._buf = bytearray()
+
+    async def reset(self) -> None:
+        import em_wake_model
+        await em_wake_model.reset_model(self._model)
+        import em_oww_warmup
+        self._warmup = em_oww_warmup.WarmupGate()
+        self._prev_score = 0.0
+        self._buf.clear()
+
+    async def feed(self, frame: bytes) -> bool:
+        """Score a 16 kHz S16_LE mono PCM frame; returns True if wake-word barge fired."""
+        loop = asyncio.get_event_loop()
+        self._buf.extend(frame)
+        while len(self._buf) >= em_wire.CHUNK_BYTES:
+            chunk = bytes(self._buf[:em_wire.CHUNK_BYTES])
+            del self._buf[:em_wire.CHUNK_BYTES]
+            samples = self._np.frombuffer(chunk, dtype=self._np.int16)
+            prediction = await loop.run_in_executor(None, self._model.predict, samples)
+            score = self._em_oww_models.scalar_score(prediction.get(self._pred_key, 0.0))
+            trusted = self._warmup.feed()
+            fired, _note = self._em_barge.decide(
+                score=score,
+                prev_score=self._prev_score,
+                in_playback=True,
+                barge_threshold=getattr(self._device, "barge_threshold", 0.25),
+                wake_threshold=getattr(self._device, "oww_threshold", 0.5),
+            )
+            self._prev_score = score
+            if fired and trusted:
+                return True
+        return False
+
+
+async def _acquire_barge_scorer(device: em_device.Device) -> _OwwBargeScorer | None:
+    """Load EchoMuse's cached OWW barge model for wake-word interruption during playback."""
+    try:
+        import numpy as np
+        import em_barge
+        import em_oww_models
+        import em_oww_warmup
+        import em_wake_model
+
+        name = getattr(device, "oww_model", None) or em_device.OWW_MODEL
+        model = await em_wake_model.acquire_barge_model(device, name)
+        pred_key = em_oww_models.prediction_key(name)
+        await em_wake_model.reset_model(model)
+        return _OwwBargeScorer(
+            device, model, pred_key, em_oww_warmup.WarmupGate(), em_barge, em_oww_models, np
+        )
+    except Exception as exc:
+        log.debug("[%s] OWW barge scorer unavailable for Solenoid duplex: %s", device.device_id, exc)
+        return None
 
 
 def _configured_url() -> str:
@@ -318,6 +396,8 @@ async def _run_duplex_loop(
     max_session_s: float,
     stop_ev: asyncio.Event,
     session_factory=aiohttp.ClientSession,
+    barge_scorer=None,
+    playback_tail_guard_s: float = PLAYBACK_TAIL_GUARD_S,
 ) -> None:
     did = device.device_id
     log.info(
@@ -333,10 +413,17 @@ async def _run_duplex_loop(
         device.oww_paused.set()
         _drain_queue(device.voice_queue)
         speaking = False
+        mic_gated_for_playback = False
+        dropping_barged_reply = False
+        current_playback = None
+        streamed_bytes = 0
+        ungate_task: asyncio.Task | None = None
         server_working = False
         pending_speaker = bytearray()
         started_at = time.monotonic()
         last_activity = started_at
+
+        scorer = barge_scorer if barge_scorer is not None else await _acquire_barge_scorer(device)
 
         headers: dict[str, str] = {}
         if token:
@@ -355,9 +442,26 @@ async def _run_duplex_loop(
                 async with http_sess.ws_connect(ws_url, headers=headers, heartbeat=20.0) as ws:
                     log.info("[%s] Connected to Solenoid satellite WS", did)
 
+                    def cancel_ungate_task() -> None:
+                        nonlocal ungate_task
+                        if ungate_task is not None and not ungate_task.done():
+                            ungate_task.cancel()
+                        ungate_task = None
+
+                    def retire_playback() -> None:
+                        nonlocal current_playback
+                        if current_playback is not None:
+                            end_fn = getattr(device, "end_playback", None)
+                            if end_fn is not None:
+                                with contextlib.suppress(Exception):
+                                    end_fn(current_playback)
+                            current_playback = None
+
                     async def flush_speaker(*, send_flush_ctrl: bool) -> None:
-                        nonlocal speaking
+                        nonlocal speaking, mic_gated_for_playback, streamed_bytes
+                        cancel_ungate_task()
                         pending_speaker.clear()
+                        streamed_bytes = 0
                         if send_flush_ctrl:
                             with contextlib.suppress(Exception):
                                 await device.send_control({"type": "speaker_flush"})
@@ -365,9 +469,37 @@ async def _run_duplex_loop(
                             with contextlib.suppress(Exception):
                                 await device.send_data(bytes([em_wire.SPEAKER_EOS_TYPE]))
                             speaking = False
+                        retire_playback()
+                        mic_gated_for_playback = False
+
+                    def schedule_ungate_after_drain(playback, audio_bytes: int) -> None:
+                        nonlocal ungate_task
+                        cancel_ungate_task()
+                        audio_s = audio_bytes / float(em_wire.SPEAKER_RATE * 2)
+                        drain_timeout_s = max(4.0, audio_s + em_wire.SPEAKER_PRIME_SECONDS + 2.0)
+
+                        async def _wait_and_ungate() -> None:
+                            nonlocal mic_gated_for_playback
+                            try:
+                                if playback is not None:
+                                    with contextlib.suppress(asyncio.TimeoutError):
+                                        await asyncio.wait_for(playback.ended.wait(), timeout=drain_timeout_s)
+                                if playback_tail_guard_s > 0:
+                                    await asyncio.sleep(playback_tail_guard_s)
+                            except asyncio.CancelledError:
+                                return
+                            finally:
+                                if current_playback is playback:
+                                    retire_playback()
+                            mic_gated_for_playback = False
+                            if scorer is not None:
+                                with contextlib.suppress(Exception):
+                                    await scorer.reset()
+
+                        ungate_task = asyncio.create_task(_wait_and_ungate(), name=f"solenoid-ungate-{did}")
 
                     async def pump_mic() -> None:
-                        nonlocal last_activity
+                        nonlocal last_activity, dropping_barged_reply
                         while not stop_ev.is_set():
                             try:
                                 item = await asyncio.wait_for(device.voice_queue.get(), timeout=0.5)
@@ -376,27 +508,64 @@ async def _run_duplex_loop(
                             if not isinstance(item, (bytes, bytearray)) or len(item) == 0:
                                 continue
                             frame = bytes(item)
+                            # While Echo speaker is playing Solenoid audio (or an HA confirmation),
+                            # send silence to Solenoid so nonlinear speaker echo never causes
+                            # self-barge-in, while running OWW on the live mic for wake-word barge-in.
+                            speaker_busy = getattr(device, "speaker_busy", 0) > 0
+                            if mic_gated_for_playback or speaker_busy:
+                                if mic_gated_for_playback and scorer is not None:
+                                    try:
+                                        barged = await scorer.feed(frame)
+                                    except Exception as exc:
+                                        log.debug("[%s] Barge scorer error: %s", did, exc)
+                                        barged = False
+                                    if barged:
+                                        log.info("[%s] Wake-word barge-in during Solenoid playback -> flushing speaker", did)
+                                        last_activity = time.monotonic()
+                                        if speaking:
+                                            dropping_barged_reply = True
+                                        await flush_speaker(send_flush_ctrl=True)
+                                        with contextlib.suppress(Exception):
+                                            await scorer.reset()
+                                        await ws.send_bytes(frame)
+                                        continue
+                                await ws.send_bytes(bytes(len(frame)))
+                                continue
+
                             if pcm16_rms(frame) >= mic_activity_threshold(device):
                                 last_activity = time.monotonic()
                             await ws.send_bytes(frame)
 
                     async def pump_speaker() -> None:
-                        nonlocal speaking, server_working, last_activity
+                        nonlocal speaking, mic_gated_for_playback, dropping_barged_reply
+                        nonlocal current_playback, streamed_bytes, server_working, last_activity
                         async for msg in ws:
                             if stop_ev.is_set():
                                 break
                             if msg.type == aiohttp.WSMsgType.BINARY:
+                                if dropping_barged_reply:
+                                    continue
                                 # Count non-silent spoken audio toward activity so long
                                 # replies don't time out, while silent patches still expire.
                                 if pcm16_rms(msg.data) >= SPEAKER_SPEECH_RMS_THRESHOLD:
                                     last_activity = time.monotonic()
                                 if not speaking:
+                                    cancel_ungate_task()
+                                    retire_playback()
+                                    begin_pb = getattr(device, "begin_playback", None)
+                                    current_playback = begin_pb() if begin_pb is not None else None
                                     device.begin_data_stream()
                                     speaking = True
+                                    mic_gated_for_playback = True
+                                    streamed_bytes = 0
+                                    if scorer is not None:
+                                        with contextlib.suppress(Exception):
+                                            await scorer.reset()
                                 pending_speaker.extend(msg.data)
                                 while len(pending_speaker) >= em_wire.SPEAKER_BYTES:
                                     period = bytes(pending_speaker[:em_wire.SPEAKER_BYTES])
                                     del pending_speaker[:em_wire.SPEAKER_BYTES]
+                                    streamed_bytes += len(period)
                                     await device.send_data(bytes([em_wire.SPEAKER_FRAME_TYPE]) + period)
                             elif msg.type == aiohttp.WSMsgType.TEXT:
                                 try:
@@ -411,10 +580,13 @@ async def _run_duplex_loop(
                                     last_activity = time.monotonic()
                                 if ev_type == "interrupted":
                                     log.info("[%s] AmphionLive barge-in yield -> flushing Echo speaker", did)
+                                    dropping_barged_reply = False
                                     await flush_speaker(send_flush_ctrl=True)
                                 elif ev_type == "audio_turn_complete":
+                                    dropping_barged_reply = False
                                     if pending_speaker:
                                         pad = bytes(em_wire.SPEAKER_BYTES - len(pending_speaker))
+                                        streamed_bytes += em_wire.SPEAKER_BYTES
                                         await device.send_data(
                                             bytes([em_wire.SPEAKER_FRAME_TYPE]) + bytes(pending_speaker) + pad
                                         )
@@ -422,6 +594,8 @@ async def _run_duplex_loop(
                                     if speaking:
                                         await device.send_data(bytes([em_wire.SPEAKER_EOS_TYPE]))
                                         speaking = False
+                                        schedule_ungate_after_drain(current_playback, streamed_bytes)
+                                        streamed_bytes = 0
                                 elif ev_type in ("session_ended", "close", "error"):
                                     log.info("[%s] Solenoid duplex ended by server (%s)", did, ev_type)
                                     stop_ev.set()

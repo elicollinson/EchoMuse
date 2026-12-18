@@ -1,6 +1,7 @@
 """Unit tests for on-demand Solenoid duplex mode (em_solenoid_duplex)."""
 
 import asyncio
+import json
 import struct
 import sys
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import aiohttp
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -25,7 +27,18 @@ class _FakeDevice:
         self.oww_paused = asyncio.Event()
         self.voice_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
         self.mic_gated = False
+        self.speaker_busy = 0
+        self.playbacks: list[SimpleNamespace] = []
         self.events: list[str] = []
+
+    def begin_playback(self):
+        pb = SimpleNamespace(ended=asyncio.Event(), started=asyncio.Event())
+        self.playbacks.append(pb)
+        self.events.append("begin_playback")
+        return pb
+
+    def end_playback(self, pb):
+        self.events.append("end_playback")
 
     async def mic_stop(self):
         self.events.append("mic_stop")
@@ -293,3 +306,196 @@ def test_esphome_solenoid_switch_list_subscribe_and_commands():
             assert sent_msgs == []
 
     asyncio.run(_run_commands())
+
+
+class _FakeWs:
+    """Scriptable aiohttp WebSocket mock for duplex loop tests."""
+
+    def __init__(self, incoming: asyncio.Queue):
+        self._incoming = incoming
+        self.sent_bytes: list[bytes] = []
+        self.sent_str: list[str] = []
+        self.got_bytes = asyncio.Event()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        msg = await self._incoming.get()
+        if msg is None:
+            raise StopAsyncIteration
+        return msg
+
+    async def send_bytes(self, data: bytes):
+        self.sent_bytes.append(data)
+        self.got_bytes.set()
+
+    async def send_str(self, data: str):
+        self.sent_str.append(data)
+
+
+class _FakeHttpSession:
+    def __init__(self, ws: _FakeWs):
+        self._ws = ws
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def ws_connect(self, *args, **kwargs):
+        return self._ws
+
+
+class _FakeBargeScorer:
+    def __init__(self, fire_on_calls: set[int] | None = None):
+        self._fire_on_calls = fire_on_calls or set()
+        self.feed_calls = 0
+        self.reset_calls = 0
+
+    async def reset(self):
+        self.reset_calls += 1
+
+    async def feed(self, frame: bytes) -> bool:
+        self.feed_calls += 1
+        return self.feed_calls in self._fire_on_calls
+
+
+def test_playback_silence_gates_mic_and_ungates_after_drain():
+    async def _run():
+        dev = _FakeDevice("dev-gate")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming)
+        scorer = _FakeBargeScorer()
+
+        loud_frame = struct.pack("<1280h", *([2000] * 1280))
+        silence_frame = bytes(len(loud_frame))
+        spk_chunk = struct.pack("<2048h", *([1500] * 2048))
+
+        loop_task = asyncio.create_task(
+            em_solenoid_duplex._run_duplex_loop(
+                dev,
+                ws_url="wss://solenoid.example/api/voice/satellite",
+                token="secret",
+                idle_timeout_s=30.0,
+                max_session_s=60.0,
+                stop_ev=stop_ev,
+                session_factory=lambda: _FakeHttpSession(ws),
+                barge_scorer=scorer,
+                playback_tail_guard_s=0.01,
+            )
+        )
+
+        # 1. Start Solenoid playback -> mic should be silence-gated
+        await incoming.put(SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=spk_chunk))
+        await asyncio.sleep(0.02)
+        assert len(dev.playbacks) == 1
+
+        ws.got_bytes.clear()
+        await dev.voice_queue.put(loud_frame)
+        await asyncio.wait_for(ws.got_bytes.wait(), timeout=1.0)
+        assert ws.sent_bytes[-1] == silence_frame
+        assert scorer.feed_calls == 1
+
+        # 2. audio_turn_complete arrives, but Echo hasn't finished draining yet -> still gated
+        await incoming.put(
+            SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps({"type": "audio_turn_complete"}))
+        )
+        await asyncio.sleep(0.02)
+        ws.got_bytes.clear()
+        await dev.voice_queue.put(loud_frame)
+        await asyncio.wait_for(ws.got_bytes.wait(), timeout=1.0)
+        assert ws.sent_bytes[-1] == silence_frame
+
+        # 3. Echo reports playback ended -> after tail guard, mic un-mutes and forwards live audio
+        dev.playbacks[0].ended.set()
+        await asyncio.sleep(0.05)
+        assert "end_playback" in dev.events
+
+        ws.got_bytes.clear()
+        await dev.voice_queue.put(loud_frame)
+        await asyncio.wait_for(ws.got_bytes.wait(), timeout=1.0)
+        assert ws.sent_bytes[-1] == loud_frame
+
+        stop_ev.set()
+        await incoming.put(None)
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_wake_word_barge_in_flushes_speaker_drops_stale_audio_and_unmutes():
+    async def _run():
+        dev = _FakeDevice("dev-barge")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming)
+        scorer = _FakeBargeScorer(fire_on_calls={1})
+
+        loud_frame = struct.pack("<1280h", *([2500] * 1280))
+        spk_chunk = struct.pack("<2048h", *([1500] * 2048))
+
+        loop_task = asyncio.create_task(
+            em_solenoid_duplex._run_duplex_loop(
+                dev,
+                ws_url="wss://solenoid.example/api/voice/satellite",
+                token="secret",
+                idle_timeout_s=30.0,
+                max_session_s=60.0,
+                stop_ev=stop_ev,
+                session_factory=lambda: _FakeHttpSession(ws),
+                barge_scorer=scorer,
+                playback_tail_guard_s=0.01,
+            )
+        )
+
+        # 1. Solenoid starts speaking -> gated
+        await incoming.put(SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=spk_chunk))
+        await asyncio.sleep(0.02)
+        assert len(dev.playbacks) == 1
+        data_events_before = [e for e in dev.events if e.startswith("data:0x2:")]
+        assert len(data_events_before) == 1
+
+        # 2. User says wake word -> barge scorer fires on frame 1
+        ws.got_bytes.clear()
+        await dev.voice_queue.put(loud_frame)
+        await asyncio.wait_for(ws.got_bytes.wait(), timeout=1.0)
+
+        assert "ctrl:speaker_flush" in dev.events
+        assert "data:0x3:1" in dev.events
+        assert "end_playback" in dev.events
+        assert ws.sent_bytes[-1] == loud_frame
+        assert scorer.reset_calls >= 2
+
+        # 3. Stale trailing binary chunk from the barged reply arrives before "interrupted" -> dropped
+        await incoming.put(SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=spk_chunk))
+        await asyncio.sleep(0.02)
+        data_events_after = [e for e in dev.events if e.startswith("data:0x2:")]
+        assert len(data_events_after) == 1  # stale chunk was NOT forwarded to speaker
+        assert len(dev.playbacks) == 1  # did NOT start a new playback or re-gate mic
+
+        # Live mic still flows unimpeded while stale reply finishes yielding
+        ws.got_bytes.clear()
+        await dev.voice_queue.put(loud_frame)
+        await asyncio.wait_for(ws.got_bytes.wait(), timeout=1.0)
+        assert ws.sent_bytes[-1] == loud_frame
+
+        # 4. Server confirms interrupted -> subsequent reply plays normally again
+        await incoming.put(SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps({"type": "interrupted"})))
+        await incoming.put(SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=spk_chunk))
+        await asyncio.sleep(0.02)
+        assert len(dev.playbacks) == 2
+
+        stop_ev.set()
+        await incoming.put(None)
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(_run())
