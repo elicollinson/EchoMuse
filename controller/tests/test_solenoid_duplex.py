@@ -336,7 +336,12 @@ def test_esphome_solenoid_switch_list_subscribe_and_commands():
 class _FakeWs:
     """Scriptable aiohttp WebSocket mock for duplex loop tests."""
 
-    def __init__(self, incoming: asyncio.Queue):
+    def __init__(self, incoming: asyncio.Queue, ready: bool = True):
+        if ready:
+            # As Solenoid does once its model is up; mic audio waits for it.
+            incoming.put_nowait(
+                SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps({"type": "ready"}))
+            )
         self._incoming = incoming
         self.sent_bytes: list[bytes] = []
         self.sent_str: list[str] = []
@@ -759,7 +764,58 @@ def test_cancellation_during_model_load_runs_cleanup():
                 await task
 
         assert not dev.oww_paused.is_set()
-        assert dev.events == ["mic_stop", "mic_start(oww_paused=False)"]
+        # The mic stream is up before the model load: the person is already talking.
+        assert dev.events == ["mic_stop", "ctrl:mic_start", "mic_stop", "mic_start(oww_paused=False)"]
+
+    asyncio.run(_run())
+
+
+def test_mic_audio_from_before_ready_is_held_and_sent_in_order():
+    """
+    Field, 2026-12-19: Solenoid's model was ready 1.25 s after the session was
+    the person's, and what they said meanwhile was discarded.
+    """
+    async def _run():
+        dev = _FakeDevice("dev-ready")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming, ready=False)
+        frames = [struct.pack("<1280h", *([1000 * n] * 1280)) for n in (1, 2, 3)]
+
+        loop_task = _start_loop(dev, ws, _FakeBargeScorer(), stop_ev)
+        await asyncio.sleep(0.01)  # past the session's own start, which empties the queue
+        for frame in frames:
+            await dev.voice_queue.put(frame)
+        await asyncio.sleep(0.05)
+        assert ws.sent_bytes == []
+
+        await incoming.put(_text(type="ready"))
+        await asyncio.sleep(0.05)
+        assert ws.sent_bytes == frames
+
+        stop_ev.set()
+        await incoming.put(None)
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_a_server_that_never_says_ready_still_gets_the_mic():
+    async def _run():
+        dev = _FakeDevice("dev-no-ready")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming, ready=False)
+        frame = struct.pack("<1280h", *([1000] * 1280))
+
+        with patch.object(em_solenoid_duplex, "READY_WAIT_S", 0.05):
+            loop_task = _start_loop(dev, ws, _FakeBargeScorer(), stop_ev)
+            await asyncio.sleep(0.01)  # past the session's own start, which empties the queue
+            assert await _mic_sends(dev, ws, frame) == frame
+
+        stop_ev.set()
+        await incoming.put(None)
+        await asyncio.wait_for(loop_task, timeout=2.0)
 
     asyncio.run(_run())
 
