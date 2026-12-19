@@ -35,6 +35,12 @@ End of a reply's audio (field, 2026-12-18: the mic never re-opened after the fir
   the mic gated. Sends to the Echo are held em_wire.VOICE_LEAD_S ahead of
   realtime, as the stock voice path's are (em_pacing).
 
+Start of a session (field, 2026-12-19: a request's opening words were mis-heard):
+  The person talks as soon as the session is theirs, and Solenoid discards
+  audio until its model is ready (1.25 s after the turn before it ended). The
+  mic stream starts before anything slow and its frames wait in voice_queue
+  for Solenoid's `ready`, then go out in order.
+
 Wire formats match natively with zero resampling:
   - Upstream:   16 kHz S16_LE mono PCM (`em_wire.CHUNK_BYTES` = 2560 B / 80 ms)
   - Downstream: 48 kHz S16_LE mono PCM (`em_wire.SPEAKER_BYTES` = 4096 B periods)
@@ -89,6 +95,9 @@ TURN_COMPLETE_GRACE_S = 0.75
 # Bounded ring of recent 80 ms live mic frames retained while silence-gated so
 # wake-word barge-in forwards the onset audio ahead of the detection frame.
 BARGE_PREROLL_FRAMES = 6
+# How long mic frames wait for Solenoid's `ready` before they are sent without
+# it. Its model took 0.45 s on 2026-12-19; voice_queue holds 20 s.
+READY_WAIT_S = 10.0
 
 # Active duplex tasks keyed by device_id so stop/status can inspect or cancel them.
 _active_tasks: dict[str, asyncio.Task] = {}
@@ -442,6 +451,26 @@ async def _run_watchdog(
     return "stopped"
 
 
+async def _await_ready(device: em_device.Device, ready_ev: asyncio.Event, started_at: float) -> None:
+    """
+    Hold the mic until Solenoid's model is ready: it discards audio before then
+    (0.45 s after the connect on 2026-12-19, the person already talking).
+    Frames wait in voice_queue, 20 s deep, and go out in order afterwards;
+    READY_WAIT_S is for a server that never says so.
+    """
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(ready_ev.wait(), timeout=READY_WAIT_S)
+    waited = device.voice_queue.qsize()
+    log.info(
+        "[%s] Solenoid %s %.2fs into the session; %d mic frames (%.2fs) waited for it",
+        device.device_id,
+        "ready" if ready_ev.is_set() else "NOT ready, sending anyway",
+        time.monotonic() - started_at,
+        waited,
+        waited * 0.08,
+    )
+
+
 # Solenoid events that show the conversation is alive (idle watchdog).
 _ACTIVITY_EVENTS = ("ready", "text", "user_text", "turn_complete", "interrupted", "reply_started", "audio_end")
 
@@ -757,10 +786,10 @@ async def _run_duplex_loop(
             headers["Authorization"] = f"Bearer {token}"
 
         try:
-            if scorer is None and bool(getattr(device, "barge_in_enabled", False)):
-                scorer_load_attempted = True
-                scorer = await _acquire_barge_scorer(device)
-
+            # The mic first, before anything slow: the person starts talking as
+            # soon as the session is theirs, and its frames wait in voice_queue
+            # until Solenoid is ready (pump_mic). Restarting the stream after the
+            # model load put the restart inside their first words.
             # Stop any bounded lock_mic turn stream first so the subsequent
             # ungated `mic_start` doesn't no-op against it (see em_button_events.py).
             # Full-duplex needs the continuous ungated stream, NOT mic_start_turn(),
@@ -769,6 +798,11 @@ async def _run_duplex_loop(
             device.mic_gated = False
             await device.send_control({"type": "mic_start"})
 
+            if scorer is None and bool(getattr(device, "barge_in_enabled", False)):
+                scorer_load_attempted = True
+                scorer = await _acquire_barge_scorer(device)
+
+            ready_ev = asyncio.Event()
             async with session_factory() as http_sess:
                 async with http_sess.ws_connect(ws_url, headers=headers, heartbeat=20.0) as ws:
                     log.info("[%s] Connected to Solenoid satellite WS", did)
@@ -779,6 +813,7 @@ async def _run_duplex_loop(
 
                     async def pump_mic() -> None:
                         nonlocal last_activity, scorer_load_attempted
+                        await _await_ready(device, ready_ev, started_at)
                         while not stop_ev.is_set():
                             try:
                                 item = await asyncio.wait_for(device.voice_queue.get(), timeout=0.5)
@@ -841,6 +876,8 @@ async def _run_duplex_loop(
                                 except Exception:
                                     continue
                                 ev_type = ev.get("type")
+                                if ev_type == "ready":
+                                    ready_ev.set()
                                 if ev_type == "interaction_status":
                                     server_working = bool(ev.get("working"))
                                     last_activity = time.monotonic()
