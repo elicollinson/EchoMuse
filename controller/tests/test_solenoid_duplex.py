@@ -87,6 +87,7 @@ def test_build_satellite_url_appends_room_and_binary_mode():
     )
     assert "audio=binary" in url
     assert "room=Office" in url
+    assert "playback_feedback=1" in url
 
 
 def test_build_satellite_url_preserves_existing_query_params():
@@ -415,6 +416,7 @@ def test_playback_silence_gates_mic_and_ungates_after_drain():
                 session_factory=lambda: _FakeHttpSession(ws),
                 barge_scorer=scorer,
                 playback_tail_guard_s=0.01,
+                turn_complete_grace_s=0.02,
             )
         )
 
@@ -640,6 +642,7 @@ def test_back_to_back_playbacks_preserve_fifo_waiters():
                 session_factory=lambda: _FakeHttpSession(ws),
                 barge_scorer=scorer,
                 playback_tail_guard_s=0.01,
+                turn_complete_grace_s=0.005,
             )
         )
 
@@ -759,3 +762,293 @@ def test_cancellation_during_model_load_runs_cleanup():
         assert dev.events == ["mic_stop", "mic_start(oww_paused=False)"]
 
     asyncio.run(_run())
+
+
+# ── end of audio: handshake, failsafe, barge drop (2026-12-18) ──────────────
+
+def _text(**ev):
+    return SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(ev))
+
+
+def _start_loop(dev, ws, scorer, stop_ev, grace_s=0.05):
+    return asyncio.create_task(
+        em_solenoid_duplex._run_duplex_loop(
+            dev,
+            ws_url="wss://solenoid.example/api/voice/satellite",
+            token="secret",
+            idle_timeout_s=30.0,
+            max_session_s=60.0,
+            stop_ev=stop_ev,
+            session_factory=lambda: _FakeHttpSession(ws),
+            barge_scorer=scorer,
+            playback_tail_guard_s=0.01,
+            turn_complete_grace_s=grace_s,
+        )
+    )
+
+
+async def _mic_sends(dev, ws, frame):
+    """Put one live mic frame in and return what reached Solenoid for it."""
+    ws.got_bytes.clear()
+    await dev.voice_queue.put(frame)
+    await asyncio.wait_for(ws.got_bytes.wait(), timeout=1.0)
+    return ws.sent_bytes[-1]
+
+
+def test_legacy_tail_patch_after_turn_complete_does_not_strand_the_mic():
+    """
+    AmphionLive sends a frame's events before that frame's audio, so a legacy
+    Solenoid's audio_turn_complete is followed by the reply's last 160 ms
+    patch. That patch reopened a speaker stream nothing ever closed, and the
+    mic stayed silence-gated until the session cap (field, 2026-12-18).
+    """
+    async def _run():
+        dev = _FakeDevice("dev-tail")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming)
+        loud_frame = struct.pack("<1280h", *([2000] * 1280))
+        spk_chunk = struct.pack("<2048h", *([1500] * 2048))
+        binary = SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=spk_chunk)
+
+        loop_task = _start_loop(dev, ws, _FakeBargeScorer(), stop_ev)
+        await incoming.put(binary)
+        await incoming.put(_text(type="audio_turn_complete"))
+        await incoming.put(binary)          # the tail patch
+        await asyncio.sleep(0.02)
+        for pb in dev.playbacks:            # the Echo plays out all it was sent
+            pb.ended.set()
+        await asyncio.sleep(0.3)
+
+        assert await _mic_sends(dev, ws, loud_frame) == loud_frame
+        assert dev.events.count("data:0x3:1") == dev.events.count("begin_data_stream") == 1
+
+        stop_ev.set()
+        await incoming.put(None)
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_legacy_audio_after_turn_complete_stays_one_stream_closed_after_the_grace():
+    """
+    With Kokoro, a legacy Solenoid's audio_turn_complete was followed by five
+    more patches of the same reply (0.67 s of speech, 2026-12-18). Closing on
+    the event cut the sentence in two streams; the stream now closes once it
+    has been quiet for the grace.
+    """
+    async def _run():
+        dev = _FakeDevice("dev-burst")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming)
+        loud_frame = struct.pack("<1280h", *([2000] * 1280))
+        silence_frame = bytes(len(loud_frame))
+        binary = SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=struct.pack("<2048h", *([1500] * 2048)))
+
+        def count(prefix):
+            return sum(e.startswith(prefix) for e in dev.events)
+
+        loop_task = _start_loop(dev, ws, _FakeBargeScorer(), stop_ev, grace_s=0.15)
+        await incoming.put(_text(type="text", text="Hi."))
+        await incoming.put(binary)
+        await incoming.put(_text(type="audio_turn_complete"))
+        for _ in range(5):
+            await incoming.put(binary)
+        await asyncio.sleep(0.05)
+
+        # All six patches in the one stream, still open inside the grace
+        assert (count("begin_data_stream"), count("data:0x2:"), count("data:0x3:")) == (1, 6, 0)
+
+        await asyncio.sleep(0.25)
+        assert (count("begin_data_stream"), count("data:0x2:"), count("data:0x3:")) == (1, 6, 1)
+        assert len(dev.playbacks) == 1
+
+        # Closed, but the Echo has not played it out: still gated
+        assert await _mic_sends(dev, ws, loud_frame) == silence_frame
+        dev.playbacks[0].ended.set()
+        await asyncio.sleep(0.05)
+        assert await _mic_sends(dev, ws, loud_frame) == loud_frame
+
+        stop_ev.set()
+        await incoming.put(None)
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_failsafe_closes_a_stream_that_no_marker_ends():
+    async def _run():
+        dev = _FakeDevice("dev-failsafe")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming)
+        loud_frame = struct.pack("<1280h", *([2000] * 1280))
+        binary = SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=struct.pack("<2048h", *([1500] * 2048)))
+
+        with patch.object(em_solenoid_duplex, "DEFAULT_STREAM_IDLE_S", 0.2):
+            # The grace is far longer here: only the failsafe can close this.
+            loop_task = _start_loop(dev, ws, _FakeBargeScorer(), stop_ev, grace_s=5.0)
+            await incoming.put(_text(type="reply_started"))
+            await incoming.put(binary)
+            await asyncio.sleep(0.08)
+            assert "data:0x3:1" not in dev.events       # inside stream_idle_s: left open
+            dev.playbacks[0].ended.set()
+            await asyncio.sleep(0.4)
+            assert dev.events.count("data:0x3:1") == 1
+            assert await _mic_sends(dev, ws, loud_frame) == loud_frame
+
+            stop_ev.set()
+            await incoming.put(None)
+            await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_sends_to_the_echo_are_paced_and_a_flush_ends_the_wait():
+    """
+    The Echo's channel holds ~5.5 s; AmphionLive ran 4.75 s ahead of playback
+    on a 34 s reply (2026-12-18). The bridge holds the lead itself (em_pacing).
+    """
+    async def _run():
+        dev = _FakeDevice("dev-pace")
+        ws = _FakeWs(asyncio.Queue())
+        period_s = em_solenoid_duplex.em_wire.SPEAKER_PERIOD_SECONDS
+        lead_s = 0.1
+        spk = em_solenoid_duplex._Speaker(
+            dev, ws, None, tail_guard_s=0.0, stream_idle_s=0.02, grace_s=0.02, lead_s=lead_s,
+        )
+        stop_ev = asyncio.Event()
+        watch = asyncio.create_task(spk.watch_idle(stop_ev))
+
+        def sent():
+            return sum(e.startswith("data:0x2:") for e in dev.events)
+
+        # Two seconds of audio in one go: about fifty periods
+        total = int(2.0 / period_s)
+        t0 = time.monotonic()
+        patch_task = asyncio.create_task(spk.audio(bytes(total * em_solenoid_duplex.em_wire.SPEAKER_BYTES)))
+        await asyncio.sleep(0.3)
+        elapsed = time.monotonic() - t0
+
+        # Held at the lead: what went out is realtime plus the lead, not all of it
+        assert not patch_task.done()
+        assert lead_s <= sent() * period_s <= elapsed + lead_s + 3 * period_s
+        assert sent() < total
+        # Audio waiting to go out is not silence: the idle watch (0.02 s, under one
+        # period's wait) left the stream open
+        assert spk.stream_open and "data:0x3:1" not in dev.events
+
+        # A flush lands inside the wait and takes the rest of the patch with it
+        before = sent()
+        await spk.flush("barge", send_flush_ctrl=True, drop_rest=True)
+        await asyncio.wait_for(patch_task, timeout=0.2)
+        await asyncio.sleep(0.1)
+        assert sent() == before
+        assert not spk.stream_open and not spk.pending and not spk.gated
+
+        stop_ev.set()
+        await asyncio.wait_for(watch, timeout=1.0)
+
+    asyncio.run(_run())
+
+
+def test_audio_end_closes_the_stream_and_reports_drained_once_the_echo_finished():
+    async def _run():
+        dev = _FakeDevice("dev-handshake")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming)
+        loud_frame = struct.pack("<1280h", *([2000] * 1280))
+        silence_frame = bytes(len(loud_frame))
+        spk_chunk = struct.pack("<2048h", *([1500] * 2048))
+
+        def drained():
+            return [json.loads(s) for s in ws.sent_str if "playback_drained" in s]
+
+        loop_task = _start_loop(dev, ws, _FakeBargeScorer(), stop_ev)
+        await incoming.put(_text(type="ready", playbackFeedback=True))
+        await incoming.put(SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=spk_chunk))
+        await incoming.put(_text(type="audio_end", id="7"))
+        await asyncio.sleep(0.02)
+
+        # Stream closed at once; nothing reported while the Echo still plays
+        assert dev.events.count("data:0x3:1") == 1
+        assert drained() == []
+        assert await _mic_sends(dev, ws, loud_frame) == silence_frame
+
+        dev.playbacks[0].ended.set()
+        await asyncio.sleep(0.05)
+        assert drained() == [{"type": "playback_drained", "id": "7"}]
+        assert await _mic_sends(dev, ws, loud_frame) == loud_frame
+
+        # With the handshake, audio_turn_complete arrives after drained: a no-op
+        before = list(dev.events)
+        await incoming.put(_text(type="audio_turn_complete"))
+        await asyncio.sleep(0.02)
+        assert dev.events == before
+        assert len(drained()) == 1
+        assert await _mic_sends(dev, ws, loud_frame) == loud_frame
+
+        stop_ev.set()
+        await incoming.put(None)
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_barge_drop_ends_at_reply_started_and_is_not_set_without_an_open_stream():
+    async def _run():
+        dev = _FakeDevice("dev-drop")
+        stop_ev = asyncio.Event()
+        incoming: asyncio.Queue = asyncio.Queue()
+        ws = _FakeWs(incoming)
+        scorer = _FakeBargeScorer(fire_on_calls={1, 2})
+        loud_frame = struct.pack("<1280h", *([2500] * 1280))
+        spk_chunk = struct.pack("<2048h", *([1500] * 2048))
+        binary = SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=spk_chunk)
+
+        loop_task = _start_loop(dev, ws, scorer, stop_ev)
+
+        # Barge while a stream is open: the rest of that reply is dropped...
+        await incoming.put(binary)
+        await asyncio.sleep(0.02)
+        assert await _mic_sends(dev, ws, loud_frame) == loud_frame
+        await incoming.put(binary)
+        await asyncio.sleep(0.02)
+        assert len(dev.playbacks) == 1
+
+        # ...until a new reply starts: its audio is the answer, and is played
+        await incoming.put(_text(type="reply_started"))
+        await incoming.put(binary)
+        await asyncio.sleep(0.02)
+        assert len(dev.playbacks) == 2
+
+        # Barge after audio_end, while the Echo drains: no stream is open, so
+        # nothing is marked for dropping and the next audio plays. The flushed
+        # reply is reported drained, since nothing of it will play now.
+        await incoming.put(_text(type="audio_end", id="9"))
+        await asyncio.sleep(0.02)
+        flushes = dev.events.count("ctrl:speaker_flush")
+        assert await _mic_sends(dev, ws, loud_frame) == loud_frame
+        assert dev.events.count("ctrl:speaker_flush") == flushes + 1
+        assert {"type": "playback_drained", "id": "9"} in [json.loads(s) for s in ws.sent_str]
+        await incoming.put(binary)
+        await asyncio.sleep(0.02)
+        assert len(dev.playbacks) == 3
+
+        stop_ev.set()
+        await incoming.put(None)
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_stream_idle_option_defaults_and_is_floored():
+    with patch.dict("os.environ", {}, clear=False) as env:
+        env.pop("SOLENOID_STREAM_IDLE_S", None)
+        assert em_solenoid_duplex._configured_stream_idle() == 2.0
+        env["SOLENOID_STREAM_IDLE_S"] = "0.1"
+        assert em_solenoid_duplex._configured_stream_idle() == 0.5
+        env["SOLENOID_STREAM_IDLE_S"] = "nonsense"
+        assert em_solenoid_duplex._configured_stream_idle() == 2.0

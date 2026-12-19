@@ -110,6 +110,7 @@ options:
   solenoid_satellite_token: ""
   solenoid_idle_timeout_s: 90
   solenoid_max_session_s: 600
+  solenoid_stream_idle_s: 2.0
 schema:
   server_host: "str"
   server_port: "int(1,65535)"
@@ -130,3 +131,4 @@ schema:
   solenoid_satellite_token: "password?"
   solenoid_idle_timeout_s: "int(10,600)"
   solenoid_max_session_s: "int(30,3600)"
+  solenoid_stream_idle_s: "float(0.5,10)"
