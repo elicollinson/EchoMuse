@@ -49,6 +49,7 @@ OPTION_ENV_VARS = {
     "solenoid_satellite_token": "SOLENOID_SATELLITE_TOKEN",
     "solenoid_idle_timeout_s": "SOLENOID_IDLE_TIMEOUT_S",
     "solenoid_max_session_s": "SOLENOID_MAX_SESSION_S",
+    "solenoid_stream_idle_s": "SOLENOID_STREAM_IDLE_S",
 }
 
 if OPTIONS_PATH.is_file():

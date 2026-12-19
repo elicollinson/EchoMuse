@@ -21,6 +21,20 @@ Acoustic echo protection (Option 1 — playback silence-gating + wake-word barge
   on the live mic so saying the wake word immediately flushes the speaker and
   un-mutes the mic. Between turns, no wake word is needed.
 
+End of a reply's audio (field, 2026-12-18: the mic never re-opened after the first reply):
+  AmphionLive sends a frame's events before that frame's audio, so "reply
+  finished" is NOT "audio finished": the last 160 ms patch follows it. The
+  bridge asks Solenoid for the explicit marker (`playback_feedback=1`):
+    Solenoid -> bridge  {"type": "audio_end", "id": ...}  after the last patch
+    bridge -> Solenoid  {"type": "playback_drained", "id": ...}  once the Echo
+                        has finished playing (device report + reverb tail)
+  A Solenoid without it sends only `audio_turn_complete`, which says the
+  reply's text is finished, not its audio: the stream closes once it has then
+  been quiet for TURN_COMPLETE_GRACE_S. A stream no audio has reached for
+  SOLENOID_STREAM_IDLE_S is closed regardless, so no missing marker can leave
+  the mic gated. Sends to the Echo are held em_wire.VOICE_LEAD_S ahead of
+  realtime, as the stock voice path's are (em_pacing).
+
 Wire formats match natively with zero resampling:
   - Upstream:   16 kHz S16_LE mono PCM (`em_wire.CHUNK_BYTES` = 2560 B / 80 ms)
   - Downstream: 48 kHz S16_LE mono PCM (`em_wire.SPEAKER_BYTES` = 4096 B periods)
@@ -44,7 +58,9 @@ import aiohttp
 
 import em_db as db
 import em_device
+import em_pacing
 import em_state
+import em_tasks
 import em_wakeword
 import em_wire
 
@@ -52,6 +68,9 @@ log = logging.getLogger("echomuse.solenoid")
 
 DEFAULT_IDLE_TIMEOUT_S = 90.0
 DEFAULT_MAX_SESSION_S = 600.0
+# A speaker stream with no audio for this long is closed without its end
+# marker. Patches arrive every 160 ms mid-reply; 2 s rides out a slow frame.
+DEFAULT_STREAM_IDLE_S = 2.0
 # Minimum floor for normalized S16_LE mic RMS; scaled up against device.noise_floor
 # so steady room noise (fans, AC, TV) does not keep the idle watchdog alive.
 MIC_SPEECH_RMS_MIN = 0.015
@@ -62,6 +81,11 @@ SPEAKER_SPEECH_RMS_THRESHOLD = 0.005
 # Short room-reverb tail after the device reports playback_stats ended before
 # re-opening the live mic stream to Solenoid.
 PLAYBACK_TAIL_GUARD_S = 0.25
+# Without the end-of-audio handshake, `audio_turn_complete` only says the
+# reply's text is finished: its audio can still be arriving (five patches,
+# 0.67 s of speech, followed it on 2026-12-18). The stream closes once it has
+# then been quiet this long. The longest pause measured inside a reply was 0.54 s.
+TURN_COMPLETE_GRACE_S = 0.75
 # Bounded ring of recent 80 ms live mic frames retained while silence-gated so
 # wake-word barge-in forwards the onset audio ahead of the detection frame.
 BARGE_PREROLL_FRAMES = 6
@@ -196,6 +220,16 @@ def _configured_max_session() -> float:
         return DEFAULT_MAX_SESSION_S
 
 
+def _configured_stream_idle() -> float:
+    raw = (os.environ.get("SOLENOID_STREAM_IDLE_S") or "").strip()
+    if not raw:
+        return DEFAULT_STREAM_IDLE_S
+    try:
+        return max(0.5, float(raw))
+    except ValueError:
+        return DEFAULT_STREAM_IDLE_S
+
+
 def pcm16_rms(pcm: bytes) -> float:
     """Compute normalized RMS (0.0..1.0) of 16-bit little-endian mono PCM."""
     usable = (len(pcm) // 2) * 2
@@ -219,10 +253,11 @@ def mic_activity_threshold(device: em_device.Device) -> float:
 
 
 def build_satellite_url(base_url: str, room: str | None = None) -> str:
-    """Append `room` and `audio=binary` query parameters to the satellite WS URL."""
+    """Append `room`, `audio=binary` and the end-of-audio handshake request to the satellite WS URL."""
     parsed = urlparse(base_url)
     params = dict(parse_qsl(parsed.query))
     params["audio"] = "binary"
+    params["playback_feedback"] = "1"
     if room:
         params["room"] = room
     return urlunparse(parsed._replace(query=urlencode(params)))
@@ -407,6 +442,284 @@ async def _run_watchdog(
     return "stopped"
 
 
+# Solenoid events that show the conversation is alive (idle watchdog).
+_ACTIVITY_EVENTS = ("ready", "text", "user_text", "turn_complete", "interrupted", "reply_started", "audio_end")
+
+
+class _Speaker:
+    """
+    The Echo's speaker during one duplex session: the open data stream, the
+    playbacks still draining on the device, and the mic gate that follows them.
+
+    A stream opens on a reply's first audio. It closes on `audio_end`; without
+    that marker, once it has been quiet for `grace_s` after
+    `audio_turn_complete`, or for `stream_idle_s` with no end in sight. The mic
+    stays gated until the Echo reports each closed stream played out; only then
+    is an `audio_end` answered `playback_drained`.
+    """
+
+    def __init__(
+        self, device: em_device.Device, ws, scorer, *, tail_guard_s: float, stream_idle_s: float,
+        grace_s: float = TURN_COMPLETE_GRACE_S, lead_s: float = em_wire.VOICE_LEAD_S,
+    ):
+        self.device = device
+        self.did = device.device_id
+        self.ws = ws
+        self.scorer = scorer
+        self.tail_guard_s = tail_guard_s
+        self.stream_idle_s = stream_idle_s
+        self.grace_s = grace_s
+        self.lead_s = lead_s
+        self.stream_open = False            # a speaker data stream is open
+        self.text_done = False           # audio_turn_complete seen, no newer reply's text since
+        self.gated = False               # live mic frames are replaced by silence
+        self.dropping = False            # discarding the rest of a barged reply
+        self.playbacks: list = []        # begun on the device, not yet retired
+        self.pending = bytearray()
+        self.streamed_bytes = 0
+        self.preroll: deque[bytes] = deque(maxlen=BARGE_PREROLL_FRAMES)
+        self.last_audio = 0.0            # last patch in or period out
+        self._first_send: float | None = None   # this stream's first period, for pacing
+        self._paced_s = 0.0
+        self._cut = asyncio.Event()      # set by flush: ends any pacing wait
+        self._undrained: list = []       # audio_end ids not yet answered
+        self._drains: set[asyncio.Task] = set()
+        self._lock = asyncio.Lock()      # mic pump, speaker pump and idle watch all change the stream
+
+    def _gate(self, on: bool) -> None:
+        if on != self.gated:
+            self.gated = on
+            log.info("[%s] Solenoid mic gate %s", self.did, "on" if on else "off")
+
+    def _end_playback_obj(self, pb) -> None:
+        end_fn = getattr(self.device, "end_playback", None)
+        if end_fn is not None:
+            with contextlib.suppress(Exception):
+                end_fn(pb)
+
+    def prune_completed_playbacks(self) -> None:
+        """Retire only playbacks whose device report already arrived."""
+        still_active = []
+        for pb in self.playbacks:
+            if pb.ended.is_set():
+                self._end_playback_obj(pb)
+            else:
+                still_active.append(pb)
+        self.playbacks[:] = still_active
+
+    def retire_playbacks_through(self, target_pb) -> None:
+        """Retire target_pb and any FIFO predecessors."""
+        if target_pb is None:
+            return
+        try:
+            idx = self.playbacks.index(target_pb)
+        except ValueError:
+            return
+        for pb in self.playbacks[: idx + 1]:
+            self._end_playback_obj(pb)
+        del self.playbacks[: idx + 1]
+
+    def retire_all_playbacks(self) -> None:
+        """Retire all active playback waiters (on explicit flush or teardown)."""
+        for pb in self.playbacks:
+            self._end_playback_obj(pb)
+        self.playbacks.clear()
+
+    async def _reset_scorer(self) -> None:
+        if self.scorer is not None:
+            with contextlib.suppress(Exception):
+                await self.scorer.reset()
+
+    async def audio(self, data: bytes) -> None:
+        """One 48 kHz patch from Solenoid; a reply's first opens the stream and gates the mic."""
+        async with self._lock:
+            self.last_audio = time.monotonic()
+            if not self.stream_open:
+                self.prune_completed_playbacks()
+                begin_pb = getattr(self.device, "begin_playback", None)
+                pb = begin_pb() if begin_pb is not None else None
+                if pb is not None:
+                    self.playbacks.append(pb)
+                self.device.begin_data_stream()
+                self.stream_open = True
+                self._gate(True)
+                self.preroll.clear()
+                self.streamed_bytes = 0
+                self._first_send = None
+                self._paced_s = 0.0
+                await self._reset_scorer()
+                log.info("[%s] Solenoid speaker stream opened", self.did)
+            self.pending.extend(data)
+            cut = self._cut
+        # Held to `lead_s` ahead of realtime, as the stock voice path is: the
+        # Echo's channel is ~5.5 s deep and filling it blocks its reader until
+        # the link drops (em_pacing). AmphionLive ran 4.75 s ahead on a 34 s reply.
+        # ponytail: the speaker pump waits here, so a server `interrupted` is
+        # read only after queued audio has paced through; that is as long as
+        # the server runs past `lead_s` (0.75 s measured). Its own sender task
+        # if that grows. A wake-word barge comes from the mic pump and is not delayed.
+        while not cut.is_set():
+            async with self._lock:
+                if cut.is_set() or len(self.pending) < em_wire.SPEAKER_BYTES:
+                    return
+                now = time.monotonic()
+                delay = 0.0 if self._first_send is None else em_pacing.lead_delay(
+                    self.streamed_bytes / float(em_wire.SPEAKER_RATE * 2), now - self._first_send, self.lead_s
+                )
+                if delay <= 0:
+                    if self._first_send is None:
+                        self._first_send = now
+                    period = bytes(self.pending[:em_wire.SPEAKER_BYTES])
+                    del self.pending[:em_wire.SPEAKER_BYTES]
+                    self.streamed_bytes += len(period)
+                    self.last_audio = now
+                    await self.device.send_data(bytes([em_wire.SPEAKER_FRAME_TYPE]) + period)
+                    continue
+            # Outside the lock, and ended by a flush: a barge must land inside
+            # the wait, and what is still unsent of this patch goes with it.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(cut.wait(), timeout=delay)
+            self._paced_s += time.monotonic() - now
+
+    async def close(self, cause: str, reply_id=None) -> None:
+        """
+        End the open stream, if any, and wait out the Echo's playback. With a
+        `reply_id` (audio_end) the wait ends in `playback_drained`, stream or not:
+        a reply with no audio, or one already closed, still owes its answer.
+        """
+        async with self._lock:
+            await self._close_locked(cause, reply_id)
+
+    def _log_closed(self, cause: str) -> None:
+        log.info("[%s] Solenoid speaker stream closed cause=%s paced=%.1fs", self.did, cause, self._paced_s)
+
+    async def _close_locked(self, cause: str, reply_id=None) -> None:
+        target_pb = self.playbacks[-1] if self.playbacks else None
+        audio_bytes = self.streamed_bytes
+        if self.stream_open:
+            if self.pending:
+                pad = bytes(em_wire.SPEAKER_BYTES - len(self.pending))
+                audio_bytes += em_wire.SPEAKER_BYTES
+                await self.device.send_data(
+                    bytes([em_wire.SPEAKER_FRAME_TYPE]) + bytes(self.pending) + pad
+                )
+                self.pending.clear()
+            await self.device.send_data(bytes([em_wire.SPEAKER_EOS_TYPE]))
+            self.stream_open = False
+            self.streamed_bytes = 0
+            self._log_closed(cause)
+        elif reply_id is None:
+            return
+        if reply_id is not None:
+            self._undrained.append(reply_id)
+        task = em_tasks.spawn(
+            self._drain(target_pb, audio_bytes, reply_id), name=f"solenoid-drain-{self.did}"
+        )
+        self._drains.add(task)
+        task.add_done_callback(self._drains.discard)
+
+    async def _drain(self, playback, audio_bytes: int, reply_id) -> None:
+        """One closed stream: device report, reverb tail, then un-gate and answer."""
+        audio_s = audio_bytes / float(em_wire.SPEAKER_RATE * 2)
+        if playback is not None:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    playback.ended.wait(),
+                    timeout=max(4.0, audio_s + em_wire.SPEAKER_PRIME_SECONDS + 2.0),
+                )
+        if self.tail_guard_s > 0:
+            await asyncio.sleep(self.tail_guard_s)
+        self.retire_playbacks_through(playback)
+        if not self.stream_open and not self.playbacks:
+            self._gate(False)
+            self.preroll.clear()
+            await self._reset_scorer()
+        await self._drained(reply_id)
+
+    async def _drained(self, reply_id) -> None:
+        if reply_id in self._undrained:
+            self._undrained.remove(reply_id)
+            with contextlib.suppress(Exception):
+                await self.ws.send_str(json.dumps({"type": "playback_drained", "id": reply_id}))
+            log.info("[%s] Solenoid playback_drained sent id=%s", self.did, reply_id)
+
+    async def flush(self, cause: str, *, send_flush_ctrl: bool, drop_rest: bool = False) -> None:
+        """
+        Drop everything queued or playing (barge, yield, teardown). `drop_rest`
+        also discards what is still to come of the reply being cut — decided
+        here, under the lock, so only a stream open at this instant counts.
+        """
+        async with self._lock:
+            if drop_rest and self.stream_open:
+                self.dropping = True
+            for task in list(self._drains):
+                task.cancel()
+            self._cut.set()                 # a patch waiting on pacing stops here
+            self._cut = asyncio.Event()
+            self.pending.clear()
+            self.preroll.clear()
+            self.streamed_bytes = 0
+            if send_flush_ctrl:
+                with contextlib.suppress(Exception):
+                    await self.device.send_control({"type": "speaker_flush"})
+            if self.stream_open or send_flush_ctrl:
+                with contextlib.suppress(Exception):
+                    await self.device.send_data(bytes([em_wire.SPEAKER_EOS_TYPE]))
+                if self.stream_open:
+                    self._log_closed(cause)
+                self.stream_open = False
+            self.retire_all_playbacks()
+            self._gate(False)
+            # Nothing more of these replies will play: answer them now.
+            for reply_id in list(self._undrained):
+                await self._drained(reply_id)
+
+    async def event(self, ev_type, ev: dict) -> None:
+        """A JSON event from Solenoid that bears on playback."""
+        if ev_type == "ready":
+            log.info(
+                "[%s] Solenoid end-of-audio handshake %s",
+                self.did,
+                "active" if ev.get("playbackFeedback") else "legacy",
+            )
+        elif ev_type == "reply_started":
+            # Audio from here on belongs to the new reply, not the barged one.
+            self.dropping = False
+            self.text_done = False
+        elif ev_type == "text":
+            # A reply is being written: all a legacy Solenoid says of a new one.
+            self.text_done = False
+        elif ev_type == "interrupted":
+            log.info("[%s] AmphionLive barge-in yield -> flushing Echo speaker", self.did)
+            self.dropping = False
+            await self.flush("interrupted", send_flush_ctrl=True)
+        elif ev_type == "audio_end":
+            await self.close("audio_end", ev.get("id"))
+        elif ev_type == "audio_turn_complete":
+            # The reply's text is finished, not its audio: the idle watch closes
+            # the stream. After an audio_end it is closed already.
+            self.dropping = False
+            self.text_done = True
+
+    async def watch_idle(self, stop_ev: asyncio.Event) -> None:
+        """
+        Close a stream gone quiet: for `grace_s` once the reply's text is done,
+        for `stream_idle_s` otherwise, the failsafe no missing marker gets past.
+        """
+        tick = min(0.1, self.grace_s / 2, self.stream_idle_s / 2)
+        while not stop_ev.is_set():
+            await asyncio.sleep(tick)
+            async with self._lock:
+                # Audio still waiting on the pacing in `audio` is not "no audio".
+                if not self.stream_open or len(self.pending) >= em_wire.SPEAKER_BYTES:
+                    continue
+                limit, cause = (
+                    (self.grace_s, "turn_complete") if self.text_done else (self.stream_idle_s, "failsafe")
+                )
+                if time.monotonic() - self.last_audio >= limit:
+                    await self._close_locked(cause)
+
+
 async def _run_duplex_loop(
     device: em_device.Device,
     *,
@@ -418,6 +731,7 @@ async def _run_duplex_loop(
     session_factory=aiohttp.ClientSession,
     barge_scorer=None,
     playback_tail_guard_s: float = PLAYBACK_TAIL_GUARD_S,
+    turn_complete_grace_s: float = TURN_COMPLETE_GRACE_S,
 ) -> None:
     did = device.device_id
     log.info(
@@ -432,15 +746,7 @@ async def _run_duplex_loop(
         was_paused = device.oww_paused.is_set()
         device.oww_paused.set()
         _drain_queue(device.voice_queue)
-        speaking = False
-        mic_gated_for_playback = False
-        dropping_barged_reply = False
-        active_playbacks: list = []
-        streamed_bytes = 0
-        ungate_task: asyncio.Task | None = None
-        barge_preroll: deque[bytes] = deque(maxlen=BARGE_PREROLL_FRAMES)
         server_working = False
-        pending_speaker = bytearray()
         started_at = time.monotonic()
         last_activity = started_at
         scorer = barge_scorer
@@ -466,91 +772,13 @@ async def _run_duplex_loop(
             async with session_factory() as http_sess:
                 async with http_sess.ws_connect(ws_url, headers=headers, heartbeat=20.0) as ws:
                     log.info("[%s] Connected to Solenoid satellite WS", did)
-
-                    def cancel_ungate_task() -> None:
-                        nonlocal ungate_task
-                        if ungate_task is not None and not ungate_task.done():
-                            ungate_task.cancel()
-                        ungate_task = None
-
-                    def _end_playback_obj(pb) -> None:
-                        end_fn = getattr(device, "end_playback", None)
-                        if end_fn is not None:
-                            with contextlib.suppress(Exception):
-                                end_fn(pb)
-
-                    def prune_completed_playbacks() -> None:
-                        """Retire only playbacks whose device report already arrived."""
-                        still_active = []
-                        for pb in active_playbacks:
-                            if pb.ended.is_set():
-                                _end_playback_obj(pb)
-                            else:
-                                still_active.append(pb)
-                        active_playbacks[:] = still_active
-
-                    def retire_playbacks_through(target_pb) -> None:
-                        """Retire target_pb and any FIFO predecessors in active_playbacks."""
-                        if target_pb is None:
-                            return
-                        try:
-                            idx = active_playbacks.index(target_pb)
-                        except ValueError:
-                            return
-                        for pb in active_playbacks[: idx + 1]:
-                            _end_playback_obj(pb)
-                        del active_playbacks[: idx + 1]
-
-                    def retire_all_playbacks() -> None:
-                        """Retire all active playback waiters (on explicit flush or teardown)."""
-                        for pb in active_playbacks:
-                            _end_playback_obj(pb)
-                        active_playbacks.clear()
-
-                    async def flush_speaker(*, send_flush_ctrl: bool) -> None:
-                        nonlocal speaking, mic_gated_for_playback, streamed_bytes
-                        cancel_ungate_task()
-                        pending_speaker.clear()
-                        barge_preroll.clear()
-                        streamed_bytes = 0
-                        if send_flush_ctrl:
-                            with contextlib.suppress(Exception):
-                                await device.send_control({"type": "speaker_flush"})
-                        if speaking or send_flush_ctrl:
-                            with contextlib.suppress(Exception):
-                                await device.send_data(bytes([em_wire.SPEAKER_EOS_TYPE]))
-                            speaking = False
-                        retire_all_playbacks()
-                        mic_gated_for_playback = False
-
-                    def schedule_ungate_after_drain(playback, audio_bytes: int) -> None:
-                        nonlocal ungate_task
-                        cancel_ungate_task()
-                        audio_s = audio_bytes / float(em_wire.SPEAKER_RATE * 2)
-                        drain_timeout_s = max(4.0, audio_s + em_wire.SPEAKER_PRIME_SECONDS + 2.0)
-
-                        async def _wait_and_ungate() -> None:
-                            nonlocal mic_gated_for_playback
-                            try:
-                                if playback is not None:
-                                    with contextlib.suppress(asyncio.TimeoutError):
-                                        await asyncio.wait_for(playback.ended.wait(), timeout=drain_timeout_s)
-                                if playback_tail_guard_s > 0:
-                                    await asyncio.sleep(playback_tail_guard_s)
-                            except asyncio.CancelledError:
-                                return
-                            retire_playbacks_through(playback)
-                            if not speaking and not active_playbacks:
-                                mic_gated_for_playback = False
-                                barge_preroll.clear()
-                                if scorer is not None:
-                                    with contextlib.suppress(Exception):
-                                        await scorer.reset()
-
-                        ungate_task = asyncio.create_task(_wait_and_ungate(), name=f"solenoid-ungate-{did}")
+                    spk = _Speaker(
+                        device, ws, scorer, tail_guard_s=playback_tail_guard_s,
+                        stream_idle_s=_configured_stream_idle(), grace_s=turn_complete_grace_s,
+                    )
 
                     async def pump_mic() -> None:
-                        nonlocal last_activity, dropping_barged_reply, scorer, scorer_load_attempted
+                        nonlocal last_activity, scorer_load_attempted
                         while not stop_ev.is_set():
                             try:
                                 item = await asyncio.wait_for(device.voice_queue.get(), timeout=0.5)
@@ -563,32 +791,30 @@ async def _run_duplex_loop(
                             # send silence to Solenoid so nonlinear speaker echo never causes
                             # self-barge-in, while running OWW on the live mic for wake-word barge-in.
                             speaker_busy = getattr(device, "speaker_busy", 0) > 0
-                            if mic_gated_for_playback or speaker_busy:
-                                if mic_gated_for_playback and _barge_permitted(device):
-                                    if scorer is None and not scorer_load_attempted:
+                            if spk.gated or speaker_busy:
+                                if spk.gated and _barge_permitted(device):
+                                    if spk.scorer is None and not scorer_load_attempted:
                                         scorer_load_attempted = True
-                                        scorer = await _acquire_barge_scorer(device)
-                                    if scorer is not None:
+                                        spk.scorer = await _acquire_barge_scorer(device)
+                                    if spk.scorer is not None:
                                         try:
-                                            barged = await scorer.feed(frame)
+                                            barged = await spk.scorer.feed(frame)
                                         except Exception as exc:
                                             log.debug("[%s] Barge scorer error: %s", did, exc)
                                             barged = False
                                         if barged and _barge_permitted(device):
                                             log.info("[%s] Wake-word barge-in during Solenoid playback -> flushing speaker", did)
                                             last_activity = time.monotonic()
-                                            preroll = list(barge_preroll)
-                                            if speaking:
-                                                dropping_barged_reply = True
-                                            await flush_speaker(send_flush_ctrl=True)
+                                            preroll = list(spk.preroll)
+                                            await spk.flush("barge", send_flush_ctrl=True, drop_rest=True)
                                             with contextlib.suppress(Exception):
-                                                await scorer.reset()
+                                                await spk.scorer.reset()
                                             for pframe in preroll:
                                                 await ws.send_bytes(pframe)
                                             await ws.send_bytes(frame)
                                             continue
-                                if mic_gated_for_playback:
-                                    barge_preroll.append(frame)
+                                if spk.gated:
+                                    spk.preroll.append(frame)
                                 await ws.send_bytes(bytes(len(frame)))
                                 continue
 
@@ -597,39 +823,18 @@ async def _run_duplex_loop(
                             await ws.send_bytes(frame)
 
                     async def pump_speaker() -> None:
-                        nonlocal speaking, mic_gated_for_playback, dropping_barged_reply
-                        nonlocal streamed_bytes, server_working, last_activity
+                        nonlocal server_working, last_activity
                         async for msg in ws:
                             if stop_ev.is_set():
                                 break
                             if msg.type == aiohttp.WSMsgType.BINARY:
-                                if dropping_barged_reply:
+                                if spk.dropping:
                                     continue
                                 # Count non-silent spoken audio toward activity so long
                                 # replies don't time out, while silent patches still expire.
                                 if pcm16_rms(msg.data) >= SPEAKER_SPEECH_RMS_THRESHOLD:
                                     last_activity = time.monotonic()
-                                if not speaking:
-                                    cancel_ungate_task()
-                                    prune_completed_playbacks()
-                                    begin_pb = getattr(device, "begin_playback", None)
-                                    pb = begin_pb() if begin_pb is not None else None
-                                    if pb is not None:
-                                        active_playbacks.append(pb)
-                                    device.begin_data_stream()
-                                    speaking = True
-                                    mic_gated_for_playback = True
-                                    barge_preroll.clear()
-                                    streamed_bytes = 0
-                                    if scorer is not None:
-                                        with contextlib.suppress(Exception):
-                                            await scorer.reset()
-                                pending_speaker.extend(msg.data)
-                                while len(pending_speaker) >= em_wire.SPEAKER_BYTES:
-                                    period = bytes(pending_speaker[:em_wire.SPEAKER_BYTES])
-                                    del pending_speaker[:em_wire.SPEAKER_BYTES]
-                                    streamed_bytes += len(period)
-                                    await device.send_data(bytes([em_wire.SPEAKER_FRAME_TYPE]) + period)
+                                await spk.audio(msg.data)
                             elif msg.type == aiohttp.WSMsgType.TEXT:
                                 try:
                                     ev = json.loads(msg.data)
@@ -639,31 +844,13 @@ async def _run_duplex_loop(
                                 if ev_type == "interaction_status":
                                     server_working = bool(ev.get("working"))
                                     last_activity = time.monotonic()
-                                elif ev_type in ("ready", "text", "user_text", "turn_complete", "interrupted"):
+                                elif ev_type in _ACTIVITY_EVENTS:
                                     last_activity = time.monotonic()
-                                if ev_type == "interrupted":
-                                    log.info("[%s] AmphionLive barge-in yield -> flushing Echo speaker", did)
-                                    dropping_barged_reply = False
-                                    await flush_speaker(send_flush_ctrl=True)
-                                elif ev_type == "audio_turn_complete":
-                                    dropping_barged_reply = False
-                                    if pending_speaker:
-                                        pad = bytes(em_wire.SPEAKER_BYTES - len(pending_speaker))
-                                        streamed_bytes += em_wire.SPEAKER_BYTES
-                                        await device.send_data(
-                                            bytes([em_wire.SPEAKER_FRAME_TYPE]) + bytes(pending_speaker) + pad
-                                        )
-                                        pending_speaker.clear()
-                                    if speaking:
-                                        await device.send_data(bytes([em_wire.SPEAKER_EOS_TYPE]))
-                                        speaking = False
-                                        target_pb = active_playbacks[-1] if active_playbacks else None
-                                        schedule_ungate_after_drain(target_pb, streamed_bytes)
-                                        streamed_bytes = 0
-                                elif ev_type in ("session_ended", "close", "error"):
+                                if ev_type in ("session_ended", "close", "error"):
                                     log.info("[%s] Solenoid duplex ended by server (%s)", did, ev_type)
                                     stop_ev.set()
                                     break
+                                await spk.event(ev_type, ev)
                             elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                                 stop_ev.set()
                                 break
@@ -682,10 +869,11 @@ async def _run_duplex_loop(
                         ),
                         name=f"solenoid-wd-{did}",
                     )
+                    idle_task = asyncio.create_task(spk.watch_idle(stop_ev), name=f"solenoid-idle-{did}")
                     stop_wait = asyncio.create_task(stop_ev.wait())
                     try:
                         _, pending = await asyncio.wait(
-                            [mic_task, spk_task, wd_task, stop_wait],
+                            [mic_task, spk_task, wd_task, idle_task, stop_wait],
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         stop_ev.set()
@@ -696,7 +884,11 @@ async def _run_duplex_loop(
                         with contextlib.suppress(Exception):
                             await ws.send_str(json.dumps({"type": "stop"}))
                     finally:
-                        await flush_speaker(send_flush_ctrl=False)
+                        # On every exit, a cancelled session included: a pump
+                        # left running would keep feeding a closed socket.
+                        for t in (mic_task, spk_task, wd_task, idle_task, stop_wait):
+                            t.cancel()
+                        await spk.flush("teardown", send_flush_ctrl=False)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
